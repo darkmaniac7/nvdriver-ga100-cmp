@@ -114,6 +114,8 @@ u32 nv_rs_gsp_route_hwm_read(u32 *out, u32 n);
 void nv_rs_uvm_pt_auto_median_log(u32 gpu_id, u32 mode, u32 reasons, u64 median_ns, u64 best_ns,
                                   u32 stores, u32 rounds);
 void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode);
+bool nv_rs_uvm_pt_ce_write(void);
+void nv_rs_uvm_ce_pt_log(u32 gpu_id, u32 event, u64 a, u64 b, u64 c, u64 d);
 
 /* Opt-in: UVM GPU page-table pages from a per-GPU VRAM pool (see uvm_node.rs VidPtPool).
  * 0 = sysmem page tables (default, baseline),
@@ -299,6 +301,58 @@ MODULE_PARM_DESC(uvm_pt_4k_sysmem,
 u32 nv_rs_uvm_pt_4k_sysmem(void)
 {
     return uvm_pt_4k_sysmem;
+}
+
+/* Opt-in (optimization wave plan 2.3): when uvm_pt_vidmem places 4 KiB leaf page tables in
+ * VRAM, DMA-copy bulk (>=64 PTE) leaf writes and unmaps through a dedicated physical-mode
+ * kernel Copy Engine channel from a pre-allocated 256 KiB coherent sysmem staging buffer.
+ * Default false (N): bit-identical to BAR1-only page-table writes. */
+static bool uvm_pt_ce_write;
+module_param(uvm_pt_ce_write, bool, 0444);
+MODULE_PARM_DESC(uvm_pt_ce_write,
+                 "Opt-in: DMA-copy bulk (>=64 PTE) 4 KiB VRAM page-table updates via CE "
+                 "when uvm_pt_vidmem is enabled (default N)");
+
+bool nv_rs_uvm_pt_ce_write(void)
+{
+    return uvm_pt_ce_write;
+}
+
+/* Telemetry and lifecycle log for the CE page-table writer (ce_pt.rs).
+ * event: 1=ready (a=ce, b=pce_mask, c=chid, d=runlist),
+ *        2=setup_failed (a=step, b=status, c=detail, d=ce),
+ *        3=runtime_fallback (a=reason, b=ce_pt_ops, c=ce_pt_bytes, d=ce_pt_fallbacks),
+ *        4=teardown_summary (a=ce_pt_ops, b=ce_pt_bytes, c=ce_pt_ns, d=ce_pt_fallbacks). */
+void nv_rs_uvm_ce_pt_log(u32 gpu_id, u32 event, u64 a, u64 b, u64 c, u64 d)
+{
+    switch (event) {
+    case 1:
+        pr_info("nvidia_rs: uvm_pt_ce_write gpu=0x%08x ready ce=COPY%llu pce_mask=0x%llx "
+                "chid=%llu runlist=%llu\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    case 2:
+        pr_warn("nvidia_rs: uvm_pt_ce_write gpu=0x%08x setup failed step=%llu status=0x%llx "
+                "detail=0x%llx ce=%llu; falling back to BAR1\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    case 3:
+        pr_warn("nvidia_rs: uvm_pt_ce_write gpu=0x%08x runtime fallback reason=%llu "
+                "ce_pt_ops=%llu ce_pt_bytes=%llu ce_pt_fallbacks=%llu\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    case 4:
+        pr_info("nvidia_rs: uvm_pt_ce_write gpu=0x%08x teardown "
+                "ce_pt_ops=%llu ce_pt_bytes=%llu ce_pt_ns=%llu ce_pt_fallbacks=%llu\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    default:
+        break;
+    }
 }
 
 #define NV_RS_UVM_PT_PAGE 4096U

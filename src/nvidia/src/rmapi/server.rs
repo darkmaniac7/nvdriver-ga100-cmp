@@ -39,6 +39,21 @@ pub const fn is_kernel_scrub_client(handle: u32) -> bool {
 
 const _: () = assert!(KERNEL_SCRUB_CLIENT_FIRST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
 const _: () = assert!(KERNEL_SCRUB_CLIENT_LAST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
+
+/// Client handles of the kernel CE page-table writer clients (`gpu::ce_pt_channel`,
+/// `kernel/ce_pt.rs`). Disjoint from generated user handles and from `KERNEL_SCRUB_CLIENT_*`.
+pub const KERNEL_CE_PT_CLIENT_FIRST: u32 = 0xc1e0_7000;
+pub const KERNEL_CE_PT_CLIENT_LAST: u32 = 0xc1e0_703f;
+
+/// `true` for a handle reserved for a kernel CE page-table writer client.
+#[inline]
+pub const fn is_kernel_ce_pt_client(handle: u32) -> bool {
+    handle >= KERNEL_CE_PT_CLIENT_FIRST && handle <= KERNEL_CE_PT_CLIENT_LAST
+}
+
+const _: () = assert!(KERNEL_CE_PT_CLIENT_FIRST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
+const _: () = assert!(KERNEL_CE_PT_CLIENT_LAST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
+const _: () = assert!(KERNEL_CE_PT_CLIENT_FIRST > KERNEL_SCRUB_CLIENT_LAST);
 /// Generated resource handles: RsClient+0xa0 (start) and +0xa4 (count).
 pub const RESOURCE_HANDLE_BASE: u32 = 0xcaf0_0000;
 pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
@@ -1013,7 +1028,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) || is_kernel_scrub_client(request.root) {
+            if self.client_exists(request.root) || is_kernel_scrub_client(request.root) || is_kernel_ce_pt_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root

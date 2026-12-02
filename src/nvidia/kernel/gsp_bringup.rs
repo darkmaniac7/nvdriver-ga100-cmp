@@ -356,6 +356,8 @@ extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_mark_boot_dead(pci: *mut c_void, err: i32);
     fn nv_rs_pci_boot_dead_err(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_uvm_pt_ce_write() -> bool;
     fn nv_rs_fsp_probe_only() -> bool;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gsp_rpc_lock();
@@ -1182,11 +1184,28 @@ fn handle_rc_record(
     #[cfg(nv_rs_edu_guest)]
     let scrub_rc = false;
     #[cfg(not(nv_rs_edu_guest))]
-    if !scrub_rc {
+    let ce_pt_internal_rc =
+        crate::ce_pt::note_rc(gpu_id, rch.chid, rch.nv2080_engine_type, rch.except_type);
+    #[cfg(nv_rs_edu_guest)]
+    let ce_pt_internal_rc = false;
+    #[cfg(not(nv_rs_edu_guest))]
+    if !scrub_rc && !ce_pt_internal_rc {
         crate::gsp_fault::note_rc(gpu_id, rch.chid, rch.except_type);
     }
     let want_hbm_backoff = maybe_record_gsp_hbm_incident(gpu_id, function, payload);
     log_rc_triggered(gpu_id, rch);
+    if ce_pt_internal_rc {
+        // Internal CE PT channel RC: never forward into user-channel rc_notify_targets.
+        if want_hbm_backoff {
+            match mode {
+                RcDeliveryMode::Direct => unsafe { nv_rs_ga100_hbm_schedule_backoff(gpu_id) },
+                RcDeliveryMode::IrqBatch { schedule_hbm_backoff, .. } => {
+                    *schedule_hbm_backoff = true;
+                }
+            }
+        }
+        return;
+    }
     match mode {
         RcDeliveryMode::Direct => {
             if want_hbm_backoff {
@@ -3838,6 +3857,8 @@ pub extern "C" fn nv_rs_gsp_mark_shutdown(gpu_id: u32) {
             slot.shutdown.store(true, Ordering::Release);
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ce_pt::quiesce_shutdown_wait(gpu_id);
 }
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
@@ -5992,6 +6013,130 @@ pub fn ring_usermode_doorbell_checked(gpu_id: u32, generation: u64, token: u32) 
 #[inline]
 pub fn ring_usermode_doorbell(gpu_id: u32, generation: u64, token: u32) -> bool {
     ring_usermode_doorbell_checked(gpu_id, generation, token).is_ok()
+}
+
+/// Returns `(chip_family, arch_family, chip_impl)` of `gpu_id`'s live GSP-RM session, or
+/// `None` without an active session. `chip_impl` is `Some(impl)` when `probed_boot42 != 0`.
+#[inline(never)]
+pub fn session_identity(gpu_id: u32) -> Option<(GspFirmwareChipFamily, ArchFamily, Option<u32>)> {
+    if gpu_id == 0 {
+        return None;
+    }
+    let _guard = GspRpcGuard::lock();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let session = pool.by_gpu(gpu_id)?;
+    if !session.is_active() || session.generation() == 0 {
+        return None;
+    }
+    let chip_impl = (session.probed_boot42 != 0).then(|| {
+        BootId::from_pmc_boot(session.probed_boot0, session.probed_boot42).implementation
+    });
+    Some((session.chip, session.family, chip_impl))
+}
+
+#[inline]
+fn uvm_pt_ce_write_enabled() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe { nv_rs_uvm_pt_ce_write() }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+/// Rings the usermode doorbell for the kernel CE page-table writer (`uvm_pt_ce_write=1`).
+///
+/// Admits GA100 (`ArchFamily::Ampere`) and discrete GB202 (`ArchFamily::Blackwell2`,
+/// `PMC_BOOT_42` impl `0x2`, `boot_dead == 0`, strictly gated on `uvm_pt_ce_write=1`). On
+/// GB202, probes `NV_VIRTUAL_FUNCTION_TIME_0` (`0x00bb_0080`) before posting the write and
+/// disambiguates aligned `0xbad0_0000..=0xbadf_ffe0` wraps against static `NV_PMC_BOOT_42`
+/// (`0x0000_0a00`). Leaves `ring_usermode_doorbell` untouched for all existing callers.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub fn ring_usermode_doorbell_for_ce_pt(
+    gpu_id: u32,
+    generation: u64,
+    token: u32,
+) -> Result<(), u32> {
+    use nv_rs_core::gpu::ce_pt_channel::{
+        classify_doorbell_time0, doorbell_boot42_confirms_live, doorbell_refuse as r,
+        DoorbellTime0Verdict, GB202_CHIP_IMPLEMENTATION,
+    };
+    const NVC361_TIME_0: u64 = 0x80;
+    const NVC361_NOTIFY_CHANNEL_PENDING: u64 = 0x90;
+    const NV_PMC_BOOT_42: u64 = 0x0000_0a00;
+    if gpu_id == 0 || generation == 0 {
+        return Err(r::INVALID_ARGS);
+    }
+    let _guard = GspRpcGuard::lock();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu(gpu_id) else {
+        return Err(r::NO_SESSION);
+    };
+    if !session.is_active()
+        || session.is_shutdown()
+        || is_gpu_shutdown(gpu_id)
+        || session.pci.is_null()
+    {
+        return Err(r::INACTIVE_OR_SHUTDOWN);
+    }
+    if session.generation() != generation {
+        return Err(r::GENERATION_MISMATCH);
+    }
+    if session.health.fatal {
+        return Err(r::FATAL_SESSION);
+    }
+    let base = nv_rs_core::gpu::gsp_cuda_mem_580::GA100_USERMODE_BAR0_OFFSET;
+    match session.family {
+        ArchFamily::Ampere => {
+            if unsafe { nv_rs_pci_write32(session.pci, base + NVC361_NOTIFY_CHANNEL_PENDING, token) }
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(r::WRITE_FAILED)
+            }
+        }
+        ArchFamily::Blackwell2 => {
+            if !uvm_pt_ce_write_enabled() {
+                return Err(r::PARAM_DISABLED);
+            }
+            if session.probed_boot42 == 0
+                || BootId::from_pmc_boot(session.probed_boot0, session.probed_boot42)
+                    .implementation
+                    != GB202_CHIP_IMPLEMENTATION
+            {
+                return Err(r::UNSUPPORTED_FAMILY);
+            }
+            if unsafe { nv_rs_pci_boot_dead_err(session.pci) != 0 } {
+                return Err(r::BOOT_DEAD);
+            }
+            let mut time0 = 0u32;
+            let rc = unsafe { nv_rs_pci_read32(session.pci, base + NVC361_TIME_0, &mut time0) };
+            match classify_doorbell_time0(rc, time0) {
+                DoorbellTime0Verdict::Live => {}
+                DoorbellTime0Verdict::Dead => return Err(r::BAD_TIME0),
+                DoorbellTime0Verdict::NeedsBoot42Confirm => {
+                    let mut boot42 = 0u32;
+                    let b_rc =
+                        unsafe { nv_rs_pci_read32(session.pci, NV_PMC_BOOT_42, &mut boot42) };
+                    if !doorbell_boot42_confirms_live(b_rc, boot42, session.probed_boot42) {
+                        return Err(r::BAD_BOOT42);
+                    }
+                }
+            }
+            if unsafe { nv_rs_pci_write32(session.pci, base + NVC361_NOTIFY_CHANNEL_PENDING, token) }
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(r::WRITE_FAILED)
+            }
+        }
+        _ => Err(r::UNSUPPORTED_FAMILY),
+    }
 }
 
 #[inline(never)]
@@ -13830,5 +13975,67 @@ pub(crate) mod tests {
             );
             test_deactivate_dummy_session(GPU);
         }
+
+    #[test]
+    fn ce_pt_doorbell_gb202_param_and_time0_guards() {
+        use nv_rs_core::gpu::ce_pt_channel::{doorbell_refuse as r, GB202_DOORBELL_TOKEN_BIT30};
+        let _lock = crate::test_lock::lock();
+        const GPU: u32 = 0x00fe_705c;
+        const GEN: u64 = 0x705c;
+        const TOKEN: u32 = GB202_DOORBELL_TOKEN_BIT30 | (0x0e << 16) | 7;
+        const TIME0: u64 = nv_rs_core::gpu::gsp_cuda_mem_580::GA100_USERMODE_BAR0_OFFSET + 0x80;
+        const DOORBELL: u64 = nv_rs_core::gpu::gsp_cuda_mem_580::GA100_USERMODE_BAR0_OFFSET + 0x90;
+        const BOOT42: u64 = 0x0000_0a00;
+        const GB202_BOOT42: u32 = 0x1b2a_1000; // Blackwell2 arch=0x1b, impl=0x2
+
+        let mut pci = FakePci::default();
+        pci.bar0_reg_values.insert(TIME0, 0x1234_5680);
+        pci.bar0_reg_values.insert(BOOT42, GB202_BOOT42);
+
+        let slot = install_fake_session(GPU, GEN, pci.token(), ArchFamily::Blackwell2);
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[slot].probed_boot42 = GB202_BOOT42;
+        }
+
+        // Default param=0: refuses with PARAM_DISABLED and writes zero BAR0 registers
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Err(r::PARAM_DISABLED));
+        assert!(pci.bar0_writes.is_empty());
+
+        // Enabled param=1 + live TIME_0: rings exact bit-30 token
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Ok(()));
+        assert_eq!(pci.bar0_writes, vec![(DOORBELL, TOKEN)]);
+
+        // Aligned 0xbad0_0000 TIME_0 wrap: confirmed live via PMC_BOOT_42
+        pci.bar0_writes.clear();
+        pci.bar0_reg_values.insert(TIME0, 0xbad0_0000);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Ok(()));
+        assert_eq!(pci.bar0_writes, vec![(DOORBELL, TOKEN)]);
+
+        // Unaligned 0xbadf_5601 PRI fault: refuses immediately with BAD_TIME0
+        pci.bar0_writes.clear();
+        pci.bar0_reg_values.insert(TIME0, 0xbadf_5601);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Err(r::BAD_TIME0));
+        assert!(pci.bar0_writes.is_empty());
+
+        // Aligned wrap + dead PMC_BOOT_42 (0xffff_ffff): refuses with BAD_BOOT42
+        pci.bar0_reg_values.insert(TIME0, 0xbad0_0000);
+        pci.bar0_reg_values.insert(BOOT42, 0xffff_ffff);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Err(r::BAD_BOOT42));
+        assert!(pci.bar0_writes.is_empty());
+
+        // Non-GB202 impl=0x3 (e.g. GB203): refuses with UNSUPPORTED_FAMILY
+        pci.bar0_reg_values.insert(TIME0, 0x1234_5680);
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[slot].probed_boot42 = 0x1b3a_1000;
+        }
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Err(r::UNSUPPORTED_FAMILY));
+        assert!(pci.bar0_writes.is_empty());
+
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        retire_fake_session(slot);
     }
 }

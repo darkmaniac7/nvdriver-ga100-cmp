@@ -1640,6 +1640,7 @@ unsafe fn gsp_end_session(gpu_id: u32) -> bool {
     let stopped = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
     if !stopped {
         crate::ce_scrub::abandon_tree_of_unstopped_gpu(gpu_id);
+        crate::ce_pt::mark_unstopped_gpu(gpu_id);
     }
     stopped
 }
@@ -23210,6 +23211,10 @@ mod two_session_gr_tests {
     extern "C" fn nv_rs_uvm_pt_io_zero(io: *mut c_void) { crate::uvm_node::test_pt_io_zero(io) }
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_4k_sysmem() -> u32 { crate::uvm_node::test_pt_4k_sysmem() }
+    #[no_mangle]
+    extern "C" fn nv_rs_uvm_pt_ce_write() -> bool { crate::ce_pt::test_pt_ce_write_param() }
+    #[no_mangle]
+    extern "C" fn nv_rs_uvm_ce_pt_log(_g: u32, _ev: u32, _a: u64, _b: u64, _c: u64, _d: u64) {}
     #[no_mangle]
     extern "C" fn nv_rs_fb_carve_top_down_refused(gpu_id: u32, why: u32, end: u64, bar1: u64) { crate::uvm_node::test_carve_refused(gpu_id, why, end, bar1) }
     #[no_mangle]

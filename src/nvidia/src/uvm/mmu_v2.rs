@@ -446,6 +446,20 @@ pub trait PageTableOps {
     fn read_entry(&self, page: usize, offset_bytes: u32) -> u64;
     fn write_entry(&self, page: usize, offset_bytes: u32, val: u64);
 
+    /// Zeroes `count` consecutive 4 KiB PTEs starting at `start_slot` in 4K leaf `page`.
+    /// Default writes 0 via `write_entry`; `SysmemPageTree` overrides this to batch bulk
+    /// (`>= 64` PTE) VRAM leaf unmaps through the CE PT writer when enabled.
+    fn zero_entries_4k(&self, page: usize, start_slot: usize, count: usize) {
+        let mut k = 0usize;
+        while k < count {
+            self.write_entry(page, ((start_slot + k) as u32) * 8, 0);
+            k += 1;
+        }
+    }
+
+    /// Commits any pending batched bulk PTE updates before returning from an unmap walk.
+    fn finish_bulk_pt_writes(&self) {}
+
     fn mask_has_bit(&self, page: usize, bit: usize) -> bool;
     fn mask_set_bit(&self, page: usize, bit: usize);
     fn mask_clear_bit(&self, page: usize, bit: usize);
@@ -901,11 +915,7 @@ pub fn unmap_range_break_before_make<T: PageTableOps>(
 
         // 4) 4 KiB SMALL subtable under PDE0[i0] high 64 bits
         if let Some(pt) = ops.find_child(p0, i0, PT_LEVEL_PTE_4K) {
-            let mut k = 0usize;
-            while k < chunk_pages {
-                ops.write_entry(pt, ((start_slot + k) as u32) * 8, 0);
-                k += 1;
-            }
+            ops.zero_entries_4k(pt, start_slot, chunk_pages);
             ops.mask_clear_range(pt, start_slot, chunk_pages);
             if ops.mask_is_empty(pt) {
                 ops.write_entry(p0, u32::from(i0) * 16 + 8, 0);
@@ -916,6 +926,8 @@ pub fn unmap_range_break_before_make<T: PageTableOps>(
         ops.try_unlink_empty_pde0(p1, i1, p0);
         cur += chunk_bytes;
     }
+
+    ops.finish_bulk_pt_writes();
 
     while reserve_len > 0 {
         reserve_len -= 1;

@@ -21,6 +21,7 @@ pub mod base_post_load;
 pub mod base_pre_init;
 pub mod bus_stage;
 pub mod cbc_compbit;
+pub mod ce_pt_channel;
 pub mod ce_scrub_channel;
 pub mod chip_arch;
 pub mod cilp_preempt;

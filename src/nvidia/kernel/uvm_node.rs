@@ -1000,7 +1000,7 @@ impl SysmemPageTree {
     }
 
     #[inline(never)]
-    fn attach_raw_pt_page(&mut self, idx: usize, parent: usize, slot: u16, level: u8) -> (u64, bool) {
+    fn attach_raw_pt_page_ref(&self, idx: usize, parent: usize, slot: u16, level: u8) -> (u64, bool) {
         let slice = self.pages.as_slice();
         let page = &slice[idx];
         page.parent.set(parent as u32);
@@ -1016,6 +1016,42 @@ impl SysmemPageTree {
         last[Self::hint_slot(level)] = idx as u32;
         self.last_child.set(last);
         (page.phys.get(), page.is_video.get())
+    }
+
+    #[inline(never)]
+    fn attach_raw_pt_page(&mut self, idx: usize, parent: usize, slot: u16, level: u8) -> (u64, bool) {
+        self.attach_raw_pt_page_ref(idx, parent, slot, level)
+    }
+
+    /// Allocates an unzeroed `PT_STATE_RESERVED` VRAM pool page for full-page CE DMA fill.
+    /// Safety invariant: caller MUST populate all 4,096 bytes in VRAM (via CE DMA or full-page
+    /// BAR1 fallback + `pt_pool_sync`) BEFORE linking the page into any `PDE0` slot.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn alloc_raw_vid_pt_page_unzeroed(&mut self) -> Option<usize> {
+        if self.pt_session == 0 || self.dead || self.leaf_4k_sysmem {
+            return None;
+        }
+        let (phys, cpu) = pt_pool_alloc_unzeroed(self.gpu_id, self.pt_session)?;
+        let reuse = self.free_slot_head.get() as usize;
+        let idx = if reuse != 0 && reuse < self.pages.len() {
+            let slice = self.pages.as_slice();
+            let next_free = slice[reuse].parent.get();
+            self.free_slot_head.set(next_free);
+            slice[reuse].reinit(phys, cpu, u32::MAX, 0, 0xff, true);
+            slice[reuse].state.set(PT_STATE_RESERVED);
+            reuse
+        } else {
+            let page = PtPage::new(phys, cpu, u32::MAX, 0, 0xff, true);
+            page.state.set(PT_STATE_RESERVED);
+            let Some(new_idx) = self.pages.push(page) else {
+                pt_pool_free(self.gpu_id, self.pt_session, phys);
+                return None;
+            };
+            new_idx
+        };
+        self.vid_pages.set(self.vid_pages.get().saturating_add(1));
+        Some(idx)
     }
 
     #[inline(never)]
@@ -1310,6 +1346,8 @@ impl SysmemPageTree {
     /// when no store reached the pool since its last one (a batch of sysmem leaf PTEs only).
     #[inline]
     fn sync_pt_writes(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        self.flush_ce_pt_batch();
         if self.vid_pages.get() != 0 {
             if self.leaf_4k_sysmem() {
                 pt_pool_sync_if_written(self.gpu_id, self.pt_session, &self.io);
@@ -1317,6 +1355,149 @@ impl SysmemPageTree {
                 pt_pool_sync(self.gpu_id, self.pt_session, &self.io);
             }
         }
+    }
+
+    /// Commits any pending batched CE VRAM 4 KiB page-table copies (`uvm_pt_ce_write=1`).
+    /// On CE failure/timeout/RC/shutdown, seamlessly falls back to writing every staged entry
+    /// through CPU BAR1 + `pt_pool_sync` BEFORE linking any brand-new `PDE0` entries.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn flush_ce_pt_batch(&self) {
+        let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
+        let len = batch.len;
+        if len == 0 {
+            return;
+        }
+        let gpu_id = batch.gpu_id;
+        let session = batch.session;
+        let mut i = 0usize;
+        while i < len {
+            let op = batch.ops[i];
+            let src_pa = if op.staging_off == CE_PT_ZERO_SENTINEL {
+                batch.zero_page_phys
+            } else {
+                batch.staging_phys + u64::from(op.staging_off)
+            };
+            batch.copy_ops[i] = nv_rs_core::uvm::pushbuffer::CePhysCopyOp {
+                src_pa,
+                dst_pa: op.dst_fb_phys,
+                bytes: op.byte_len,
+            };
+            i += 1;
+        }
+        if batch.has_existing_dst {
+            // Drain any pending CPU WC BAR1 stores before CE DMA writes to existing PT pages.
+            pt_pool_sync_if_written(gpu_id, session, &self.io);
+        }
+        let ce_ok = unsafe { crate::ce_pt::submit_and_wait(gpu_id, session, &batch.copy_ops[..len]) };
+        if !ce_ok {
+            // Seamless BAR1 fallback: write every staged entry from coherent sysmem (or 0 for
+            // bulk unmap) into BAR1 and flush before publishing any newly allocated PDE0 slot.
+            let mut j = 0usize;
+            while j < len {
+                let op = batch.ops[j];
+                let qwords = (op.byte_len / 8) as usize;
+                let mut k = 0usize;
+                if op.staging_off == CE_PT_ZERO_SENTINEL {
+                    while k < qwords {
+                        unsafe {
+                            nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, 0);
+                        }
+                        pt_pool_note_write();
+                        k += 1;
+                    }
+                } else {
+                    let src_q = unsafe {
+                        batch.staging_cpu.add(op.staging_off as usize) as *const u64
+                    };
+                    while k < qwords {
+                        let v = unsafe { ptr::read_volatile(src_q.add(k)) };
+                        unsafe {
+                            nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, v);
+                        }
+                        pt_pool_note_write();
+                        k += 1;
+                    }
+                }
+                j += 1;
+            }
+            pt_pool_sync(gpu_id, session, &self.io);
+        }
+        // Publish brand-new 4 KiB leaf pages into PDE0 strictly AFTER VRAM contents are visible.
+        let slice = self.pages.as_slice();
+        let mut m = 0usize;
+        while m < len {
+            let op = batch.ops[m];
+            if op.link_parent_p0 != u32::MAX {
+                let p0 = op.link_parent_p0 as usize;
+                let i0 = op.link_slot_i0;
+                let pt_idx = op.link_pt_idx as usize;
+                let has_big_sibling = self.find_child(p0, i0, PT_LEVEL_PTE_64K).is_some();
+                let (child_phys, child_is_video) =
+                    self.attach_raw_pt_page_ref(pt_idx, p0, i0, PT_LEVEL_PTE_4K);
+                let pde_vol = self.pt_mode.pde_is_volatile(child_is_video);
+                let pde = if self.mmu_v3 {
+                    mmu_v3::make_dual_pde_small_vol(child_phys, child_is_video, pde_vol)
+                } else {
+                    mmu_v2::make_dual_pde_small_vol(child_phys, child_is_video, pde_vol)
+                };
+                let parent_page = &slice[p0];
+                let slot_off = u32::from(i0) * 16;
+                if !has_big_sibling {
+                    parent_page.mask_clear_bit(usize::from(i0));
+                    parent_page.write64(slot_off, 0);
+                }
+                parent_page.write64(slot_off + 8, pde);
+            }
+            m += 1;
+        }
+        batch.reset();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn stage_ce_pt_zero_4k(&self, pt_page: &PtPage, start_slot: usize, count: usize) -> bool {
+        if !nv_rs_core::gpu::ce_pt_channel::should_use_ce_pt(count)
+            || !pt_page.is_video.get()
+            || self.pt_session == 0
+            || self.dead
+            || self.leaf_4k_sysmem
+        {
+            return false;
+        }
+        let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
+        if batch.len >= nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS
+            || (batch.len != 0 && (batch.gpu_id != self.gpu_id || batch.session != self.pt_session))
+        {
+            self.flush_ce_pt_batch();
+        }
+        let Some((stg_cpu, stg_phys, zero_phys)) =
+            (unsafe { crate::ce_pt::staging_buffer(self.gpu_id, self.pt_session) })
+        else {
+            return false;
+        };
+        if batch.len == 0 {
+            batch.gpu_id = self.gpu_id;
+            batch.session = self.pt_session;
+            batch.staging_cpu = stg_cpu;
+            batch.staging_phys = stg_phys;
+            batch.zero_page_phys = zero_phys;
+        }
+        let byte_off = (start_slot as u64) * 8;
+        let dst_io = unsafe { pt_page.cpu.get().cast::<u8>().add(byte_off as usize).cast::<c_void>() };
+        let idx = batch.len;
+        batch.ops[idx] = CePtPendingOp {
+            dst_fb_phys: pt_page.phys.get() + byte_off,
+            dst_io,
+            staging_off: CE_PT_ZERO_SENTINEL,
+            byte_len: (count as u32) * 8,
+            link_parent_p0: u32::MAX,
+            link_slot_i0: 0,
+            link_pt_idx: 0,
+        };
+        batch.len = idx + 1;
+        batch.has_existing_dst = true;
+        true
     }
 
     /// Frees every PT/PDE0 page that `unmap_range` unlinked from its parent PDE.
@@ -1648,6 +1829,11 @@ impl SysmemPageTree {
     /// or bookkeeping between the BAR1 stores).
     /// All entries must lie within the same 2 MiB leaf table.
     fn write_pte_4k_batch(&mut self, va: u64, ptes: &[u64]) -> bool {
+        self.write_pte_4k_batch_inner(va, ptes, false)
+    }
+
+    #[inline(never)]
+    fn write_pte_4k_batch_inner(&mut self, va: u64, ptes: &[u64], defer_flush: bool) -> bool {
         if !self.active || self.dead {
             return false;
         }
@@ -1709,6 +1895,29 @@ impl SysmemPageTree {
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if nv_rs_core::gpu::ce_pt_channel::should_use_ce_pt(ptes.len())
+            && self.pt_session != 0
+            && !self.dead
+            && !self.leaf_4k_sysmem
+            && crate::ce_pt::is_ready(self.gpu_id, self.pt_session)
+        {
+            if self.try_stage_ce_pt_write_4k(p0, i0, start_slot, ptes) {
+                if !defer_flush {
+                    self.flush_ce_pt_batch();
+                }
+                return true;
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = defer_flush;
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let batch = unsafe { &*ptr::addr_of!(CE_PT_BATCH) };
+            if batch.has_unlinked_slot(p0 as u32, i0) {
+                self.flush_ce_pt_batch();
+            }
+        }
         let Some(pt) = self.find_or_alloc_child(p0, i0, PT_LEVEL_PTE_4K) else {
             return false;
         };
@@ -1729,6 +1938,114 @@ impl SysmemPageTree {
         }
         pt_page.mask_set_range(start_slot, ptes.len());
         true
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn try_stage_ce_pt_write_4k(
+        &mut self,
+        p0: usize,
+        i0: u16,
+        start_slot: usize,
+        ptes: &[u64],
+    ) -> bool {
+        let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
+        if batch.has_unlinked_slot(p0 as u32, i0) {
+            self.flush_ce_pt_batch();
+        }
+        let existing_pt = self.find_child(p0, i0, PT_LEVEL_PTE_4K);
+        if let Some(pt) = existing_pt {
+            let pt_page = &self.pages.as_slice()[pt];
+            if !pt_page.is_video.get() || pt_page.cpu.get().is_null() {
+                return false;
+            }
+        }
+        let need_bytes = if existing_pt.is_some() {
+            ptes.len() * 8
+        } else {
+            4096usize
+        };
+        if batch.len >= nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS
+            || batch.staging_used + need_bytes > nv_rs_core::gpu::ce_pt_channel::CE_PT_STAGING_BYTES
+            || (batch.len != 0 && (batch.gpu_id != self.gpu_id || batch.session != self.pt_session))
+        {
+            self.flush_ce_pt_batch();
+        }
+        let Some((stg_cpu, stg_phys, zero_phys)) =
+            (unsafe { crate::ce_pt::staging_buffer(self.gpu_id, self.pt_session) })
+        else {
+            return false;
+        };
+        if batch.len == 0 {
+            batch.gpu_id = self.gpu_id;
+            batch.session = self.pt_session;
+            batch.staging_cpu = stg_cpu;
+            batch.staging_phys = stg_phys;
+            batch.zero_page_phys = zero_phys;
+        }
+        let stg_off = batch.staging_used;
+        let stg_q = unsafe { stg_cpu.add(stg_off) as *mut u64 };
+        if let Some(pt) = existing_pt {
+            let pt_page = &self.pages.as_slice()[pt];
+            let mut k = 0usize;
+            while k < ptes.len() {
+                unsafe { ptr::write_volatile(stg_q.add(k), ptes[k]) };
+                k += 1;
+            }
+            let byte_off = (start_slot as u64) * 8;
+            let dst_io =
+                unsafe { pt_page.cpu.get().cast::<u8>().add(byte_off as usize).cast::<c_void>() };
+            let idx = batch.len;
+            batch.ops[idx] = CePtPendingOp {
+                dst_fb_phys: pt_page.phys.get() + byte_off,
+                dst_io,
+                staging_off: stg_off as u32,
+                byte_len: need_bytes as u32,
+                link_parent_p0: u32::MAX,
+                link_slot_i0: 0,
+                link_pt_idx: 0,
+            };
+            batch.len = idx + 1;
+            batch.staging_used = stg_off + need_bytes;
+            batch.has_existing_dst = true;
+            pt_page.mask_set_range(start_slot, ptes.len());
+            true
+        } else {
+            let Some(pt_raw) = self.alloc_raw_vid_pt_page_unzeroed() else {
+                return false;
+            };
+            let end_slot = start_slot + ptes.len();
+            let mut k = 0usize;
+            while k < start_slot {
+                unsafe { ptr::write_volatile(stg_q.add(k), 0) };
+                k += 1;
+            }
+            let mut j = 0usize;
+            while j < ptes.len() {
+                unsafe { ptr::write_volatile(stg_q.add(start_slot + j), ptes[j]) };
+                j += 1;
+            }
+            let mut tail = end_slot;
+            while tail < 512 {
+                unsafe { ptr::write_volatile(stg_q.add(tail), 0) };
+                tail += 1;
+            }
+            let pt_page = &self.pages.as_slice()[pt_raw];
+            pt_page.mask_set_range(start_slot, ptes.len());
+            let idx = batch.len;
+            batch.ops[idx] = CePtPendingOp {
+                dst_fb_phys: pt_page.phys.get(),
+                dst_io: pt_page.cpu.get(),
+                staging_off: stg_off as u32,
+                byte_len: 4096,
+                link_parent_p0: p0 as u32,
+                link_slot_i0: i0,
+                link_pt_idx: pt_raw as u32,
+            };
+            batch.len = idx + 1;
+            batch.staging_used = stg_off + 4096;
+            true
+        }
     }
 
     /// Maps a contiguous physical range `[base_phys, base_phys + length)` at `base_va` using
@@ -1842,6 +2159,8 @@ impl SysmemPageTree {
                         continue;
                     }
                     HugeMapResult::NoMemory => {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -1870,6 +2189,8 @@ impl SysmemPageTree {
                         continue;
                     }
                     HugeMapResult::NoMemory => {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -1920,6 +2241,8 @@ impl SysmemPageTree {
                         continue;
                     }
                     HugeMapResult::NoMemory => {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -1968,7 +2291,9 @@ impl SysmemPageTree {
                     }
                 }
             }
-            if !self.write_pte_4k_batch(va, &batch_buf[..chunk_pages]) {
+            if !self.write_pte_4k_batch_inner(va, &batch_buf[..chunk_pages], true) {
+                #[cfg(not(nv_rs_edu_guest))]
+                self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base_va, cur);
                 }
@@ -1976,6 +2301,8 @@ impl SysmemPageTree {
             }
             cur += (chunk_pages as u64) * PAGE_4K;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        self.flush_ce_pt_batch();
         true
     }
 
@@ -2021,6 +2348,8 @@ impl SysmemPageTree {
             let chunk_pages = rem_pages.min(max_in_leaf);
             let page_idx = cur / PAGE_4K;
             if !phys_of(page_idx, &mut batch_buf[..chunk_pages]) {
+                #[cfg(not(nv_rs_edu_guest))]
+                self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base, cur);
                     self.flush_tlb();
@@ -2040,6 +2369,8 @@ impl SysmemPageTree {
                             continue;
                         }
                         HugeMapResult::NoMemory => {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            self.flush_ce_pt_batch();
                             if cur > 0 {
                                 self.unmap_range(base, cur);
                                 self.flush_tlb();
@@ -2055,7 +2386,9 @@ impl SysmemPageTree {
                 batch_buf[i] = self.encode_pte_4k(batch_buf[i], false, prot, cached, kind);
                 i += 1;
             }
-            if !self.write_pte_4k_batch(va, &batch_buf[..chunk_pages]) {
+            if !self.write_pte_4k_batch_inner(va, &batch_buf[..chunk_pages], true) {
+                #[cfg(not(nv_rs_edu_guest))]
+                self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base, cur);
                     self.flush_tlb();
@@ -2065,6 +2398,8 @@ impl SysmemPageTree {
             stats.ptes_4k += chunk_pages as u64;
             cur += (chunk_pages as u64) * PAGE_4K;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        self.flush_ce_pt_batch();
         status::OK
     }
 
@@ -2311,7 +2646,13 @@ impl SysmemPageTree {
                 let cpu = pt_page.cpu.get();
                 if !cpu.is_null() {
                     if pt_page.is_video.get() {
-                        pool_zero_run(cpu, start_slot, chunk_pages);
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let ce_staged = self.stage_ce_pt_zero_4k(pt_page, start_slot, chunk_pages);
+                        #[cfg(nv_rs_edu_guest)]
+                        let ce_staged = false;
+                        if !ce_staged {
+                            pool_zero_run(cpu, start_slot, chunk_pages);
+                        }
                     } else {
                         let pt_cpu = cpu as *mut u64;
                         let mut i = 0usize;
@@ -2332,6 +2673,8 @@ impl SysmemPageTree {
             self.try_unlink_empty_pde0(p1, i1, p0);
             cur += chunk_bytes;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        self.flush_ce_pt_batch();
     }
 
     #[inline(never)]
@@ -2359,6 +2702,25 @@ impl mmu_v2::PageTableOps for SysmemPageTree {
     }
     fn write_entry(&self, page: usize, offset_bytes: u32, val: u64) {
         self.pages.as_slice()[page].write64(offset_bytes, val);
+    }
+    fn zero_entries_4k(&self, page: usize, start_slot: usize, count: usize) {
+        let pt_page = &self.pages.as_slice()[page];
+        #[cfg(not(nv_rs_edu_guest))]
+        if pt_page.is_video.get()
+            && !pt_page.cpu.get().is_null()
+            && self.stage_ce_pt_zero_4k(pt_page, start_slot, count)
+        {
+            return;
+        }
+        let mut k = 0usize;
+        while k < count {
+            pt_page.write64(((start_slot + k) as u32) * 8, 0);
+            k += 1;
+        }
+    }
+    fn finish_bulk_pt_writes(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        self.flush_ce_pt_batch();
     }
     fn mask_has_bit(&self, page: usize, bit: usize) -> bool {
         self.pages.as_slice()[page].mask_has_bit(bit)
@@ -2423,6 +2785,98 @@ static mut GOLDEN_PAGE_TREES: [SysmemPageTree; MAX_GOLDEN_TREES] = [
 ];
 /// BSS scratch buffer for batched sysmem PFN lookups and 4 KiB PTE fills (guarded by `nv_rs_uvm_lock`).
 static mut UVM_PHYS_BATCH_BUF: [u64; 512] = [0u64; 512];
+
+#[cfg(not(nv_rs_edu_guest))]
+const CE_PT_ZERO_SENTINEL: u32 = u32::MAX;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct CePtPendingOp {
+    dst_fb_phys: u64,
+    dst_io: *mut c_void,
+    staging_off: u32,
+    byte_len: u32,
+    link_parent_p0: u32,
+    link_slot_i0: u16,
+    link_pt_idx: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl CePtPendingOp {
+    const EMPTY: Self = Self {
+        dst_fb_phys: 0,
+        dst_io: ptr::null_mut(),
+        staging_off: 0,
+        byte_len: 0,
+        link_parent_p0: u32::MAX,
+        link_slot_i0: 0,
+        link_pt_idx: 0,
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct CePtBatchState {
+    gpu_id: u32,
+    session: u64,
+    staging_cpu: *mut u8,
+    staging_phys: u64,
+    zero_page_phys: u64,
+    len: usize,
+    staging_used: usize,
+    has_existing_dst: bool,
+    ops: [CePtPendingOp; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
+    copy_ops: [nv_rs_core::uvm::pushbuffer::CePhysCopyOp; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl CePtBatchState {
+    const EMPTY: Self = Self {
+        gpu_id: 0,
+        session: 0,
+        staging_cpu: ptr::null_mut(),
+        staging_phys: 0,
+        zero_page_phys: 0,
+        len: 0,
+        staging_used: 0,
+        has_existing_dst: false,
+        ops: [CePtPendingOp::EMPTY; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
+        copy_ops: [nv_rs_core::uvm::pushbuffer::CePhysCopyOp {
+            src_pa: 0,
+            dst_pa: 0,
+            bytes: 0,
+        }; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
+    };
+
+    #[inline]
+    fn reset(&mut self) {
+        self.gpu_id = 0;
+        self.session = 0;
+        self.staging_cpu = ptr::null_mut();
+        self.staging_phys = 0;
+        self.zero_page_phys = 0;
+        self.len = 0;
+        self.staging_used = 0;
+        self.has_existing_dst = false;
+    }
+
+    #[inline]
+    fn has_unlinked_slot(&self, p0: u32, i0: u16) -> bool {
+        let mut i = 0usize;
+        while i < self.len {
+            let op = self.ops[i];
+            if op.link_parent_p0 == p0 && op.link_slot_i0 == i0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// BSS batch table for Plan 2.3 CE VRAM page-table updates (guarded by `nv_rs_uvm_lock`,
+/// keeps kernel stack frames tiny and zero heap allocations in the hot path).
+#[cfg(not(nv_rs_edu_guest))]
+static mut CE_PT_BATCH: CePtBatchState = CePtBatchState::EMPTY;
 
 /// Part A (`sysmem_large_pte`): `0x003a`, one line per sysmem external map with `gsp_debug`:
 /// a = PTE-write ns << 32 | memory handle, b = base VA, c = TLB-flush ns << 32 | 2 MiB leaves,
@@ -3225,6 +3679,13 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
         pt_pool::PT_POOL_BYTES,
         u64::from(mode as u32) | (u64::from(!mode.is_enabled() as u32) << 4) | auto_bits,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    if mode.is_enabled() && crate::ce_pt::enabled() {
+        if let Some((test_fb, test_io)) = pt_pool_alloc_unzeroed(gpu_id, session) {
+            let _ = crate::ce_pt::init_for_pool(gpu_id, session, test_fb, test_io);
+            pt_pool_free(gpu_id, session, test_fb);
+        }
+    }
     pool_grant(session, mode)
 }
 
@@ -3498,6 +3959,42 @@ pub extern "C" fn nv_rs_uvm_pt_pool_stats_read(
     n
 }
 
+/// Allocates a pool page WITHOUT BAR1 zeroing (`uvm_pt_ce_write=1`). Caller MUST overwrite
+/// all 4,096 bytes in VRAM before any PDE points at it. Caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn pt_pool_alloc_unzeroed(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
+    let p = pt_pool_active(gpu_id, session)?;
+    let Some(index) = p.pages.alloc() else {
+        p.fallbacks = p.fallbacks.saturating_add(1);
+        if !p.full_noted {
+            p.full_noted = true;
+            unsafe { nv_rs_uvm_pt_pool_full_once(gpu_id, p.fb_base, p.pages.in_use()) };
+            unsafe {
+                nv_rs_gsp_diag(
+                    PT_DIAG_POOL_FULL,
+                    u64::from(gpu_id),
+                    p.fb_base,
+                    u64::from(p.pages.in_use()),
+                    0,
+                )
+            };
+        }
+        return None;
+    };
+    let io_page = unsafe {
+        p.io
+            .cast::<u8>()
+            .add(index as usize * pt_pool::PT_PAGE_BYTES as usize)
+            .cast::<c_void>()
+    };
+    let in_use = p.pages.in_use();
+    if in_use > p.hwm {
+        p.hwm = in_use;
+    }
+    pt_pool_note_in_use(in_use);
+    Some((pt_pool::page_addr(p.fb_base, index), io_page))
+}
+
 /// Returns a page to its pool; nothing happens once the pool is gone. Caller holds
 /// `nv_rs_uvm_lock`.
 fn pt_pool_free(gpu_id: u32, session: u64, fb_addr: u64) {
@@ -3512,7 +4009,9 @@ fn pt_pool_free(gpu_id: u32, session: u64, fb_addr: u64) {
 /// `nv_rs_uvm_lock`.
 fn pt_pool_sync(gpu_id: u32, session: u64, io: &PtIoCells) {
     if let Some(p) = pt_pool_active(gpu_id, session) {
+        let writes = unsafe { *ptr::addr_of!(PT_POOL_WRITES) };
         unsafe { nv_rs_uvm_pt_io_flush(p.io) };
+        p.flushed_at = writes;
         pt_io_note_drain();
         pt_io_attribute(io, &mut p.io_total);
     }
@@ -3563,6 +4062,8 @@ fn pt_pool_in_use(gpu_id: u32, session: u64) -> u32 {
 /// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
 #[inline(never)]
 unsafe fn pt_pool_retire(p: &mut VidPtPool, session_end: bool) {
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ce_pt::teardown_for_pool(p.gpu_id, p.session);
     let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
     let mut dead_trees = 0u64;
     let mut abandoned = 0u64;
@@ -3864,6 +4365,87 @@ pub(crate) unsafe fn destroy_scrub_page_tree(slot: usize) {
 pub(crate) unsafe fn abandon_scrub_page_tree(slot: usize) {
     if slot < SCRUB_PAGE_TREE_SLOTS {
         (&mut *ptr::addr_of_mut!(SCRUB_PAGE_TREES[slot])).abandon();
+    }
+}
+
+/// Page trees for the kernel CE page-table writer (`ce_pt.rs`), guarded by `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+static mut CE_PT_PAGE_TREES: [SysmemPageTree; crate::ce_pt::MAX_CE_PT_GPUS] = [
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+    SysmemPageTree::new(),
+];
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn build_ce_pt_page_tree(
+    slot: usize,
+    gpu_id: u32,
+    va: u64,
+    phys: u64,
+    bytes: u64,
+) -> Option<u64> {
+    if slot >= crate::ce_pt::MAX_CE_PT_GPUS
+        || bytes == 0
+        || ((va | phys | bytes) & (PAGE_4K - 1)) != 0
+    {
+        return None;
+    }
+    let tree = &mut *ptr::addr_of_mut!(CE_PT_PAGE_TREES[slot]);
+    tree.destroy();
+    if !tree.init(0x705c_0000 | slot as u64, gpu_id, 0, PtVidmemMode::Off) {
+        return None;
+    }
+    let kind = tree.default_pte_kind();
+    let pages = bytes / PAGE_4K;
+    let mut i = 0u64;
+    while i < pages {
+        if !tree.map_page_4k_kind(
+            va + i * PAGE_4K,
+            phys + i * PAGE_4K,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            kind,
+        ) {
+            tree.destroy();
+            return None;
+        }
+        i += 1;
+    }
+    Some(tree.root_phys)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn ce_pt_page_tree_root(slot: usize) -> Option<u64> {
+    if slot < crate::ce_pt::MAX_CE_PT_GPUS {
+        let root = (&*ptr::addr_of!(CE_PT_PAGE_TREES[slot])).root_phys;
+        if root != 0 {
+            return Some(root);
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn destroy_ce_pt_page_tree(slot: usize) {
+    if slot < crate::ce_pt::MAX_CE_PT_GPUS {
+        (&mut *ptr::addr_of_mut!(CE_PT_PAGE_TREES[slot])).destroy();
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn abandon_ce_pt_page_tree(slot: usize) {
+    if slot < crate::ce_pt::MAX_CE_PT_GPUS {
+        (&mut *ptr::addr_of_mut!(CE_PT_PAGE_TREES[slot])).abandon();
     }
 }
 
@@ -11444,4 +12026,449 @@ pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, 
         gpu_id,
         backing: 0xdd01,
     }));
+
+    // ---- Plan 2.3 (uvm_pt_ce_write) end-to-end kernel host tests ----
+
+    #[test]
+    fn ce_pt_disabled_by_default_zero_doorbells() {
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, core::sync::atomic::Ordering::SeqCst);
+        crate::ce_pt::test_hooks::reset_stats();
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9001, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = true;
+
+        let mut stats = SysmemMapStats::default();
+        let st = tree.map_sysmem_windows(
+            0x2000_0000,
+            4 * PAGE_2M,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            false,
+            false,
+            |first, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x1_0000_0000 + (first + i as u64) * PAGE_4K;
+                }
+                true
+            },
+            &mut stats,
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 0);
+        assert_eq!(stats.ptes_4k, 4 * 512);
+        tree.destroy();
+        drop(pool);
+    }
+
+    #[test]
+    fn ce_pt_threshold_boundary_63_bar1_vs_64_ce() {
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+            FAKE_POOL_GPU,
+            FAKE_POOL_SESSION,
+            CePtChipProfile::gb202(),
+            FAKE_POOL_FB_BASE,
+            pool.buf,
+            pt_pool::PT_POOL_BYTES,
+        );
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9002, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = true;
+
+        // 63 PTEs (< 64 threshold): MUST stay on CPU BAR1 (0 CE doorbells)
+        let mut ptes63 = [0u64; 63];
+        for (i, p) in ptes63.iter_mut().enumerate() {
+            *p = tree.encode_pte_4k(
+                0x1_1000_0000 + (i as u64) * PAGE_4K,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            );
+        }
+        assert!(tree.write_pte_4k_batch(0x4000_0000, &ptes63));
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 0);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 0);
+
+        // 64 PTEs (== 64 threshold) in a brand-new 2 MiB slot: MUST use CE DMA (1 doorbell, 1 copy)
+        let mut ptes64 = [0u64; 64];
+        for (i, p) in ptes64.iter_mut().enumerate() {
+            *p = tree.encode_pte_4k(
+                0x1_2000_0000 + (i as u64) * PAGE_4K,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            );
+        }
+        assert!(tree.write_pte_4k_batch(0x4020_0000 + 16 * PAGE_4K, &ptes64));
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 1);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 1);
+
+        // Verify bit-exact VRAM page contents: slots [0..16] zero, [16..80] ptes64, [80..512] zero
+        let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x4020_0000);
+        let p3 = tree.find_pde3(i4).unwrap();
+        let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+        let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+        let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+        let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+        let pt_page = &tree.pages.as_slice()[pt];
+        assert!(pt_page.is_video.get());
+        for s in 0..512usize {
+            let got = pt_page.read64((s as u32) * 8);
+            let want = if s >= 16 && s < 80 { ptes64[s - 16] } else { 0 };
+            assert_eq!(got, want, "slot {s} mismatch");
+        }
+
+        tree.destroy();
+    }
+
+    #[test]
+    fn ce_pt_64mib_sysmem_map_single_doorbell_and_bulk_unmap_gb202_mmu_v3() {
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+            FAKE_POOL_GPU,
+            FAKE_POOL_SESSION,
+            CePtChipProfile::gb202(),
+            FAKE_POOL_FB_BASE,
+            pool.buf,
+            pt_pool::PT_POOL_BYTES,
+        );
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9003, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = true;
+
+        let base_va = 0x1_0000_0000u64;
+        let map_len = 32 * PAGE_2M; // 64 MiB = 32 leaves = 16,384 PTEs
+        let writes_before = unsafe { *ptr::addr_of!(PT_POOL_WRITES) };
+        let mut stats = SysmemMapStats::default();
+        let st = tree.map_sysmem_windows(
+            base_va,
+            map_len,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            false,
+            false,
+            |first, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x2_0000_0000 + (first + i as u64) * PAGE_4K;
+                }
+                true
+            },
+            &mut stats,
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(stats.ptes_4k, 16_384);
+        // Entire 64 MiB map (32 leaves = 128 KiB) executed in ONE CE doorbell!
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 1);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 32);
+        let (ops, bytes, _ns, fb) = crate::ce_pt::telemetry_snapshot();
+        assert_eq!(ops, 32);
+        assert_eq!(bytes, 32 * 4096);
+        assert_eq!(fb, 0);
+
+        // Verify massive BAR1 store reduction: instead of 32,768 leaf BAR1 stores (16,384 zero +
+        // 16,384 PTEs), we only wrote upper directory zeroes/PDEs + 32 PDE0 links!
+        let writes_after = unsafe { *ptr::addr_of!(PT_POOL_WRITES) };
+        let bar1_stores = writes_after.wrapping_sub(writes_before);
+        assert!(bar1_stores < 3000, "too many BAR1 stores ({bar1_stores}); leaf writes leaked to BAR1!");
+
+        // Bit-exact verification of all 32 leaves x 512 PTEs directly in VRAM buffer
+        for w in 0..32u64 {
+            let va = base_va + w * PAGE_2M;
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(va);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let pt_page = &tree.pages.as_slice()[pt];
+            for s in 0..512usize {
+                let page_idx = w * 512 + s as u64;
+                let want = tree.encode_pte_4k(
+                    0x2_0000_0000 + page_idx * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                );
+                assert_eq!(pt_page.read64((s as u32) * 8), want, "win {w} slot {s}");
+            }
+        }
+
+        // Capture leaf VRAM pointers before unmap to verify CE zeroed them before reclamation
+        let mut leaf_ptrs = [ptr::null_mut::<c_void>(); 32];
+        for w in 0..32usize {
+            let va = base_va + (w as u64) * PAGE_2M;
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(va);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            leaf_ptrs[w] = tree.pages.as_slice()[pt].cpu.get();
+        }
+
+        // Unmap all 64 MiB: MUST use ONE CE doorbell using the permanent 4 KiB zero page!
+        tree.unmap_range(base_va, map_len);
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 2);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 64);
+        for (w, &io_ptr) in leaf_ptrs.iter().enumerate() {
+            for s in [0u32, 255, 511] {
+                assert_eq!(test_pt_io_read64(io_ptr, s * 8), 0, "unmap zero win {w} slot {s}");
+            }
+        }
+        tree.flush_tlb();
+        // Root + upper directories remain; all 32 leaf pages + PDE0 reclaimed!
+        tree.destroy();
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn ce_pt_ga100_mmu_v2_map_and_bulk_unmap() {
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+            FAKE_POOL_GPU,
+            FAKE_POOL_SESSION,
+            CePtChipProfile::ga100(),
+            FAKE_POOL_FB_BASE,
+            pool.buf,
+            pt_pool::PT_POOL_BYTES,
+        );
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9004, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = false;
+
+        let base_va = 0x8000_0000u64;
+        let map_len = 8 * PAGE_2M; // 16 MiB = 8 leaves
+        let mut stats = SysmemMapStats::default();
+        let st = tree.map_sysmem_windows(
+            base_va,
+            map_len,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_MEMORY_TURING,
+            false,
+            false,
+            |first, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x3_0000_0000 + (first + i as u64) * PAGE_4K;
+                }
+                true
+            },
+            &mut stats,
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 1);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 8);
+
+        // Bulk unmap through mmu_v2::unmap_range_break_before_make -> PageTableOps::zero_entries_4k
+        assert_eq!(tree.unmap_range_opts(base_va, map_len, false), mmu_v2::UnmapResult::Ok);
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 2);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 16);
+        tree.flush_tlb();
+        tree.destroy();
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn ce_pt_staging_chunking_over_256kib_splits_cleanly() {
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+            FAKE_POOL_GPU,
+            FAKE_POOL_SESSION,
+            CePtChipProfile::gb202(),
+            FAKE_POOL_FB_BASE,
+            pool.buf,
+            pt_pool::PT_POOL_BYTES,
+        );
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9005, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = true;
+
+        // 144 MiB = 72 x 4 KiB leaves = 288 KiB > 256 KiB staging -> MUST split into 64 + 8 = 2 doorbells!
+        let base_va = 0x2_0000_0000u64;
+        let map_len = 72 * PAGE_2M;
+        let mut stats = SysmemMapStats::default();
+        let st = tree.map_sysmem_windows(
+            base_va,
+            map_len,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            false,
+            false,
+            |first, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x5_0000_0000 + (first + i as u64) * PAGE_4K;
+                }
+                true
+            },
+            &mut stats,
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 2);
+        assert_eq!(crate::ce_pt::test_hooks::copy_count(), 72);
+
+        // Verify leaf 0, leaf 63 (last of chunk 1), leaf 64 (first of chunk 2), and leaf 71 (last)
+        for w in [0u64, 63, 64, 71] {
+            let va = base_va + w * PAGE_2M;
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(va);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let pt_page = &tree.pages.as_slice()[pt];
+            for s in [0usize, 255, 511] {
+                let page_idx = w * 512 + s as u64;
+                let want = tree.encode_pte_4k(
+                    0x5_0000_0000 + page_idx * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                );
+                assert_eq!(pt_page.read64((s as u32) * 8), want, "chunked win {w} slot {s}");
+            }
+        }
+        tree.destroy();
+    }
+
+    #[test]
+    fn ce_pt_fallback_on_doorbell_refuse_timeout_and_rc_isolation() {
+        use nv_rs_core::gpu::ce_pt_channel::{pt_copy_engine_type, CePtChipProfile};
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+
+        // 1) Doorbell refusal (SIM_MODE=2) -> seamless BAR1 fallback + fallback telemetry
+        {
+            let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            crate::ce_pt::test_hooks::set_sim_mode(2);
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9006, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+
+            let mut stats = SysmemMapStats::default();
+            let st = tree.map_sysmem_windows(
+                0x3_0000_0000,
+                2 * PAGE_2M,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                false,
+                false,
+                |first, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = 0x6_0000_0000 + (first + i as u64) * PAGE_4K;
+                    }
+                    true
+                },
+                &mut stats,
+            );
+            assert_eq!(st, status::OK);
+            assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+            let (_ops, _bytes, _ns, fb) = crate::ce_pt::telemetry_snapshot();
+            assert_eq!(fb, 1);
+            // Bit-exact verification that fallback wrote every PTE via BAR1 and linked PDE0!
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x3_0000_0000);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let pt_page = &tree.pages.as_slice()[pt];
+            let want0 = tree.encode_pte_4k(
+                0x6_0000_0000,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            );
+            assert_eq!(pt_page.read64(0), want0);
+            tree.destroy();
+        }
+
+        // 2) Hardware timeout (SIM_MODE=3) -> bounded timeout fallback to BAR1
+        {
+            let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::ga100(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            crate::ce_pt::test_hooks::set_sim_mode(3);
+            crate::ce_pt::test_hooks::set_timeout_ns(1_000); // 1 us for instant test
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9007, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = false;
+            let mut ptes = [0u64; 128];
+            for (i, p) in ptes.iter_mut().enumerate() {
+                *p = tree.encode_pte_4k(
+                    0x7_0000_0000 + (i as u64) * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_MEMORY_TURING,
+                );
+            }
+            assert!(tree.write_pte_4k_batch(0x4_0000_0000, &ptes));
+            assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+            let (_ops, _bytes, _ns, fb) = crate::ce_pt::telemetry_snapshot();
+            assert_eq!(fb, 1);
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x4_0000_0000);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            assert_eq!(tree.pages.as_slice()[pt].read64(127 * 8), ptes[127]);
+            tree.destroy();
+        }
+
+        // 3) Row 5 per-runlist RC isolation (GB202) + instant RC fallback (SIM_MODE=4)
+        {
+            let _ce = crate::ce_pt::test_hooks::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            // User GR channel on same ChID 7 but DIFFERENT engine_type (GR=1) must NOT match CE PT!
+            assert!(!crate::ce_pt::note_rc(FAKE_POOL_GPU, 7, 1, 31));
+            assert!(crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+
+            // Internal CE PT channel RC on COPY5 (engine_type=14) MUST match & suppress user RC delivery
+            assert!(crate::ce_pt::note_rc(FAKE_POOL_GPU, 7, pt_copy_engine_type(5), 31));
+            assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+        }
+    }
 }

@@ -65,6 +65,8 @@ mod bar1_bringup;
 mod fifo_bringup;
 mod gr_bringup;
 #[cfg(not(nv_rs_edu_guest))]
+mod ce_pt;
+#[cfg(not(nv_rs_edu_guest))]
 mod ce_scrub;
 #[cfg(not(nv_rs_edu_guest))]
 mod chan_vram_pool;

@@ -67,6 +67,7 @@ pub const CE_SET_REMAP_COMPONENTS: u32 = 0x708;
 pub const CE_SET_SEMAPHORE_A: u32 = 0x240;
 pub const CE_SET_SEMAPHORE_B: u32 = 0x244;
 pub const CE_SET_SEMAPHORE_PAYLOAD: u32 = 0x248;
+pub const CE_SET_SRC_PHYS_MODE: u32 = 0x260;
 pub const CE_SET_DST_PHYS_MODE: u32 = 0x264;
 pub const CE_SET_REMAP_CONST_B: u32 = 0x704;
 
@@ -78,6 +79,8 @@ pub const CE_LAUNCH_MEMCOPY_PIPELINED: u32 = 0x0000_0185;
 pub const CE_LAUNCH_MEMSET_REMAP: u32 = 0x0000_0585;
 
 // `LAUNCH_DMA` fields (`clc6b5.h:65-138`; same positions in `clb0b5.h`, `clc5b5.h`).
+/// `DATA_TRANSFER_TYPE_NONE` (1:0 = 0), used for standalone CE semaphore release with flush.
+pub const CE_LAUNCH_TRANSFER_NONE: u32 = 0x0;
 /// `DATA_TRANSFER_TYPE_PIPELINED` (1:0 = 1).
 pub const CE_LAUNCH_TRANSFER_PIPELINED: u32 = 0x1;
 /// `DATA_TRANSFER_TYPE_NON_PIPELINED` (1:0 = 2).
@@ -92,13 +95,21 @@ pub const CE_LAUNCH_SRC_PITCH: u32 = 1 << 7;
 pub const CE_LAUNCH_DST_PITCH: u32 = 1 << 8;
 /// `REMAP_ENABLE_TRUE` (10:10).
 pub const CE_LAUNCH_REMAP_ENABLE: u32 = 1 << 10;
+/// `SRC_TYPE_PHYSICAL` (12:12).
+pub const CE_LAUNCH_SRC_PHYSICAL: u32 = 1 << 12;
 /// `DST_TYPE_PHYSICAL` (13:13).
 pub const CE_LAUNCH_DST_PHYSICAL: u32 = 1 << 13;
+/// `FLUSH_TYPE_SYS` (25:25 = 0): system-scope membar (FB + L2 + PCIe/sysmem).
+pub const CE_LAUNCH_FLUSH_TYPE_SYS: u32 = 0 << 25;
 /// `DISABLE_PLC_TRUE` (26:26), set by stock for every class after `VOLTA_DMA_COPY_A`.
 pub const CE_LAUNCH_DISABLE_PLC: u32 = 1 << 26;
 
-/// `SET_DST_PHYS_MODE_TARGET_LOCAL_FB` (1:0 = 0, `BASIC_KIND` 0).
+/// `SET_{SRC,DST}_PHYS_MODE_TARGET_LOCAL_FB` (1:0 = 0, `BASIC_KIND` 0).
 pub const CE_DST_PHYS_MODE_LOCAL_FB: u32 = 0;
+/// `SET_{SRC,DST}_PHYS_MODE_TARGET_COHERENT_SYSMEM` (1:0 = 1, `BASIC_KIND` 0).
+pub const CE_SRC_PHYS_MODE_COHERENT_SYSMEM: u32 = 1;
+/// Hopper/Blackwell CE physical/virtual address limit (`OFFSET_{IN,OUT}_UPPER` 24:0 = 57 bits).
+pub const CE_ADDR_LIMIT_57: u64 = 1 << 57;
 /// `SET_REMAP_COMPONENTS`: `DST_X_CONST_A | COMPONENT_SIZE_ONE | NUM_DST_COMPONENTS_ONE`, the
 /// 1-byte element memset of stock `channelPushMemoryProperties` (`LINE_LENGTH_IN` = bytes).
 pub const CE_REMAP_MEMSET_U8: u32 = 0x0000_0004;
@@ -146,6 +157,7 @@ pub const HOST_SEM_RELEASE_WFI_64BIT: u32 = 0x0110_0001;
 pub const HOST_SEM_RELEASE_NOWFI_32BIT: u32 = 0x0000_0001;
 /// `NVCA6F_SEM_ADDR_HI_OFFSET` (24:0): 57-bit host semaphore address limit on Hopper/Blackwell.
 pub const HOST_SEM_5C_ADDR_LIMIT: u64 = 1 << 57;
+pub const HOST_SEM_EXECUTE_RELEASE_32BIT_NOWFI: u32 = 0x0000_0001;
 
 // Host class methods shared by `cl906f.h` and `clc56f.h` (`AMPERE_CHANNEL_GPFIFO_A`).
 /// `NV906F_SET_OBJECT` (`NVCLASS` 15:0).
@@ -526,6 +538,186 @@ impl<const N: usize> PushBuffer<N> {
     }
 }
 
+/// `LAUNCH_DMA` of one physical-mode sysmem-to-vidmem linear DMA copy (stock
+/// `uvm_hal_volta_ce_memcopy` / `channelPushMethod` with `bCeMemcopy = true`,
+/// `FLUSH_ENABLE_FALSE`, `SEMAPHORE_TYPE_NONE`): `pipelined` selects `PIPELINED` for copies
+/// after the first in a batch; `disable_plc` sets `DISABLE_PLC_TRUE` on `0xc7b5`+ (`0xcab5`
+/// Blackwell) and stays `0` on `0xc6b5` (GA100).
+#[inline]
+pub const fn ce_launch_phys_copy(pipelined: bool, disable_plc: bool) -> u32 {
+    (if pipelined {
+        CE_LAUNCH_TRANSFER_PIPELINED
+    } else {
+        CE_LAUNCH_TRANSFER_NON_PIPELINED
+    }) | CE_LAUNCH_SRC_PITCH
+        | CE_LAUNCH_DST_PITCH
+        | CE_LAUNCH_SRC_PHYSICAL
+        | CE_LAUNCH_DST_PHYSICAL
+        | if disable_plc { CE_LAUNCH_DISABLE_PLC } else { 0 }
+}
+
+/// `LAUNCH_DMA` of a trailing CE one-word semaphore release with `FLUSH_ENABLE_TRUE` and
+/// `FLUSH_TYPE_SYS` (stock `uvm_hal_volta_ce_semaphore_release` /
+/// `uvm_hal_hopper_ce_semaphore_release`). Drains every prior pipelined copy in the batch to
+/// FB/L2 with a system-scope membar before writing the 32-bit CE semaphore payload to sysmem.
+#[inline]
+pub const fn ce_launch_sema_release_sys(disable_plc: bool) -> u32 {
+    CE_LAUNCH_TRANSFER_NONE
+        | CE_LAUNCH_FLUSH_ENABLE
+        | CE_LAUNCH_FLUSH_TYPE_SYS
+        | CE_LAUNCH_SEMAPHORE_ONE_WORD
+        | if disable_plc { CE_LAUNCH_DISABLE_PLC } else { 0 }
+}
+
+/// One physical-mode coherent-sysmem to local-FB linear DMA copy in a CE page-table batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CePhysCopyOp {
+    /// Coherent sysmem bus DMA physical address (`OFFSET_IN`), 8-byte aligned.
+    pub src_pa: u64,
+    /// Local FB physical address (`OFFSET_OUT`), 8-byte aligned.
+    pub dst_pa: u64,
+    /// Linear byte length (`LINE_LENGTH_IN`), non-zero and 8-byte aligned.
+    pub bytes: u32,
+}
+
+/// Envelope of a batched physical-mode CE copy pushbuffer block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CePhysCopyBatchSpec {
+    /// `SET_OBJECT` class ID (`0xc6b5` GA100 or `0xcab5` GB202).
+    pub class_engine_id: u32,
+    /// Virtual address of the 32-bit CE completion semaphore in the channel VAS.
+    pub ce_sema_va: u64,
+    /// 32-bit payload released by CE after `FLUSH_ENABLE_TRUE | FLUSH_TYPE_SYS`.
+    pub ce_payload: u32,
+    /// Virtual address of the 32-bit host fetch semaphore in the channel VAS.
+    pub host_sema_va: u64,
+    /// 32-bit payload released by the host GPFIFO fetcher after the block.
+    pub host_payload: u32,
+    /// `true` on Hopper/Blackwell (`0x5c..0x6c`), `false` on GA100 (`0x10..0x1c`).
+    pub use_host_sem_5c: bool,
+    /// `true` on `0xc7b5`+ (`0xcab5` GB202), `false` on `0xc6b5` (GA100).
+    pub disable_plc: bool,
+    /// `true` on Hopper/Blackwell (57-bit CE/host addresses), `false` on GA100 (49/40-bit).
+    pub addr_limit_57: bool,
+}
+
+/// Exact number of 32-bit pushbuffer words [`encode_ce_phys_copy_batch`] emits for `op_count`
+/// copies (returns 0 when `op_count == 0`).
+///
+/// Layout:
+/// - Header: `SET_OBJECT` (2) + `SET_SRC_PHYS_MODE` + `SET_DST_PHYS_MODE` (3) = 5 words
+/// - Per copy: `OFFSET_IN_UPPER..OFFSET_OUT_LOWER` (5) + `LINE_LENGTH_IN` (2) + `LAUNCH_DMA` (2)
+///   = 9 words
+/// - Trailing CE flush + semaphore release: `SET_SEMAPHORE_A..PAYLOAD` (4) + `LAUNCH_DMA` (2)
+///   = 6 words
+/// - Trailing host semaphore release: 5 words (`0x10..0x1c`) or 6 words (`0x5c..0x6c`)
+#[inline]
+pub const fn ce_phys_copy_batch_words(op_count: usize, use_host_sem_5c: bool) -> usize {
+    if op_count == 0 {
+        return 0;
+    }
+    let host_words = if use_host_sem_5c { 6 } else { 5 };
+    5 + op_count * 9 + 6 + host_words
+}
+
+/// Encodes a batch of coherent-sysmem -> local-FB physical DMA copies followed by a
+/// system-scope CE flush+semaphore release and a host fetch semaphore release into `out`.
+///
+/// Returns `None` if `ops` is empty, `out` is too short, or any address/length is unaligned,
+/// zero, overflowing, or beyond the address limit of the chip.
+#[inline(never)]
+pub fn encode_ce_phys_copy_batch(
+    spec: &CePhysCopyBatchSpec,
+    ops: &[CePhysCopyOp],
+    out: &mut [u32],
+) -> Option<usize> {
+    if ops.is_empty() {
+        return None;
+    }
+    let need = ce_phys_copy_batch_words(ops.len(), spec.use_host_sem_5c);
+    if out.len() < need {
+        return None;
+    }
+    let ce_limit = if spec.addr_limit_57 {
+        CE_ADDR_LIMIT_57
+    } else {
+        CE_ADDR_LIMIT
+    };
+    let host_limit = if spec.use_host_sem_5c {
+        CE_ADDR_LIMIT_57
+    } else {
+        HOST_SEMA_ADDR_LIMIT
+    };
+    if spec.ce_sema_va >= ce_limit || (spec.ce_sema_va & 3) != 0 {
+        return None;
+    }
+    if spec.host_sema_va >= host_limit || (spec.host_sema_va & 3) != 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < ops.len() {
+        let op = ops[i];
+        if op.bytes == 0 || (op.bytes & 7) != 0 || (op.src_pa & 7) != 0 || (op.dst_pa & 7) != 0 {
+            return None;
+        }
+        let src_end = op.src_pa.checked_add(u64::from(op.bytes))?;
+        let dst_end = op.dst_pa.checked_add(u64::from(op.bytes))?;
+        if src_end > ce_limit || dst_end > ce_limit {
+            return None;
+        }
+        i += 1;
+    }
+
+    let mut n = 0usize;
+    let mut put = |w: u32| {
+        out[n] = w;
+        n += 1;
+    };
+    put(method_inc(SUBCH_RM, HOST_SET_OBJECT, 1));
+    put(spec.class_engine_id & 0xffff);
+    put(method_inc(SUBCH_RM, CE_SET_SRC_PHYS_MODE, 2));
+    put(CE_SRC_PHYS_MODE_COHERENT_SYSMEM);
+    put(CE_DST_PHYS_MODE_LOCAL_FB);
+
+    let mut k = 0usize;
+    while k < ops.len() {
+        let op = ops[k];
+        put(method_inc(SUBCH_RM, CE_OFFSET_IN_UPPER, 4));
+        put((op.src_pa >> 32) as u32);
+        put(op.src_pa as u32);
+        put((op.dst_pa >> 32) as u32);
+        put(op.dst_pa as u32);
+        put(method_inc(SUBCH_RM, CE_LINE_LENGTH_IN, 1));
+        put(op.bytes);
+        put(method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1));
+        put(ce_launch_phys_copy(k > 0, spec.disable_plc));
+        k += 1;
+    }
+
+    put(method_inc(SUBCH_RM, CE_SET_SEMAPHORE_A, 3));
+    put((spec.ce_sema_va >> 32) as u32);
+    put(spec.ce_sema_va as u32);
+    put(spec.ce_payload);
+    put(method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1));
+    put(ce_launch_sema_release_sys(spec.disable_plc));
+
+    if spec.use_host_sem_5c {
+        put(method_inc(SUBCH_RM, HOST_SEM_ADDR_LO, 5));
+        put(spec.host_sema_va as u32);
+        put((spec.host_sema_va >> 32) as u32);
+        put(spec.host_payload);
+        put(0);
+        put(HOST_SEM_EXECUTE_RELEASE_32BIT_NOWFI);
+    } else {
+        put(method_inc(SUBCH_RM, HOST_SEMAPHORE_A, 4));
+        put((spec.host_sema_va >> 32) as u32);
+        put(spec.host_sema_va as u32);
+        put(spec.host_payload);
+        put(HOST_SEMAPHORED_RELEASE_4B_NOWFI);
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1091,157 @@ mod tests {
                 0x0110_0001,
             ]
         );
+    }
+
+    #[test]
+    fn ce_phys_copy_batch_ga100_and_gb202_exact_words() {
+        let ga_spec = CePhysCopyBatchSpec {
+            class_engine_id: 0xc6b5,
+            ce_sema_va: 0x1_3001_0400,
+            ce_payload: 7,
+            host_sema_va: 0x1_3001_0410,
+            host_payload: 7,
+            use_host_sem_5c: false,
+            disable_plc: false,
+            addr_limit_57: false,
+        };
+        let ops1 = [CePhysCopyOp {
+            src_pa: 0x2_0010_0000,
+            dst_pa: 0x4_0000_2000,
+            bytes: 4096,
+        }];
+        let mut out = [0u32; 64];
+        let n = encode_ce_phys_copy_batch(&ga_spec, &ops1, &mut out).unwrap();
+        assert_eq!(n, ce_phys_copy_batch_words(1, false));
+        assert_eq!(n, 25);
+        assert_eq!(
+            &out[..n],
+            &[
+                method_inc(SUBCH_RM, HOST_SET_OBJECT, 1),
+                0xc6b5,
+                method_inc(SUBCH_RM, CE_SET_SRC_PHYS_MODE, 2),
+                1,
+                0,
+                method_inc(SUBCH_RM, CE_OFFSET_IN_UPPER, 4),
+                0x2,
+                0x0010_0000,
+                0x4,
+                0x0000_2000,
+                method_inc(SUBCH_RM, CE_LINE_LENGTH_IN, 1),
+                4096,
+                method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1),
+                0x0000_3182,
+                method_inc(SUBCH_RM, CE_SET_SEMAPHORE_A, 3),
+                0x1,
+                0x3001_0400,
+                7,
+                method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1),
+                0x0000_000c,
+                method_inc(SUBCH_RM, HOST_SEMAPHORE_A, 4),
+                0x1,
+                0x3001_0410,
+                7,
+                HOST_SEMAPHORED_RELEASE_4B_NOWFI,
+            ]
+        );
+
+        let gb_spec = CePhysCopyBatchSpec {
+            class_engine_id: 0xcab5,
+            ce_sema_va: 0x1_3001_0400,
+            ce_payload: 42,
+            host_sema_va: 0x1_3001_0410,
+            host_payload: 42,
+            use_host_sem_5c: true,
+            disable_plc: true,
+            addr_limit_57: true,
+        };
+        let ops2 = [
+            CePhysCopyOp {
+                src_pa: 0x3_0000_0000,
+                dst_pa: 0x8_0000_0000,
+                bytes: 4096,
+            },
+            CePhysCopyOp {
+                src_pa: 0x3_0000_1000,
+                dst_pa: 0x8_0000_5000,
+                bytes: 512,
+            },
+        ];
+        let n2 = encode_ce_phys_copy_batch(&gb_spec, &ops2, &mut out).unwrap();
+        assert_eq!(n2, ce_phys_copy_batch_words(2, true));
+        assert_eq!(n2, 35);
+        assert_eq!(out[13], 0x0400_3182);
+        assert_eq!(out[22], 0x0400_3181);
+        assert_eq!(out[28], 0x0400_000c);
+        assert_eq!(
+            &out[29..35],
+            &[
+                method_inc(SUBCH_RM, HOST_SEM_ADDR_LO, 5),
+                0x3001_0410,
+                0x1,
+                42,
+                0,
+                HOST_SEM_EXECUTE_RELEASE_32BIT_NOWFI,
+            ]
+        );
+
+        assert_eq!(ce_phys_copy_batch_words(64, true), 593);
+        assert_eq!(ce_phys_copy_batch_words(64, false), 592);
+    }
+
+    #[test]
+    fn ce_phys_copy_batch_validation_rejects_bad_inputs() {
+        let spec = CePhysCopyBatchSpec {
+            class_engine_id: 0xc6b5,
+            ce_sema_va: 0x1_3001_0400,
+            ce_payload: 1,
+            host_sema_va: 0x1_3001_0410,
+            host_payload: 1,
+            use_host_sem_5c: false,
+            disable_plc: false,
+            addr_limit_57: false,
+        };
+        let good = [CePhysCopyOp {
+            src_pa: 0x1000,
+            dst_pa: 0x2000,
+            bytes: 512,
+        }];
+        let mut out = [0u32; 32];
+        assert!(encode_ce_phys_copy_batch(&spec, &[], &mut out).is_none());
+        assert!(encode_ce_phys_copy_batch(&spec, &good, &mut out[..24]).is_none());
+        assert!(encode_ce_phys_copy_batch(
+            &spec,
+            &[CePhysCopyOp { src_pa: 0x1004, dst_pa: 0x2000, bytes: 512 }],
+            &mut out
+        )
+        .is_none());
+        assert!(encode_ce_phys_copy_batch(
+            &spec,
+            &[CePhysCopyOp { src_pa: 0x1000, dst_pa: 0x2004, bytes: 512 }],
+            &mut out
+        )
+        .is_none());
+        assert!(encode_ce_phys_copy_batch(
+            &spec,
+            &[CePhysCopyOp { src_pa: 0x1000, dst_pa: 0x2000, bytes: 0 }],
+            &mut out
+        )
+        .is_none());
+        assert!(encode_ce_phys_copy_batch(
+            &spec,
+            &[CePhysCopyOp { src_pa: 0x1000, dst_pa: 0x2000, bytes: 516 }],
+            &mut out
+        )
+        .is_none());
+        let high = [CePhysCopyOp {
+            src_pa: CE_ADDR_LIMIT,
+            dst_pa: 0x2000,
+            bytes: 512,
+        }];
+        assert!(encode_ce_phys_copy_batch(&spec, &high, &mut out).is_none());
+        let mut gb = spec;
+        gb.use_host_sem_5c = true;
+        gb.addr_limit_57 = true;
+        assert!(encode_ce_phys_copy_batch(&gb, &high, &mut out).is_some());
     }
 }
