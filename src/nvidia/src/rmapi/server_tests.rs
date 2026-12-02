@@ -588,6 +588,49 @@ fn kernel_scrub_client_handles_cannot_be_named_or_generated() {
     let generated = client(&mut server, &mut objects);
     assert_eq!(generated & !CLIENT_INDEX_MASK, CLIENT_HANDLE_BASE);
     assert!(!is_kernel_scrub_client(generated));
+    assert!(!is_kernel_ce_pt_client(generated));
+}
+
+#[test]
+fn kernel_ce_pt_client_handles_cannot_be_named_or_generated() {
+    let mut server = std::boxed::Box::new(Server::<4, 8>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    for handle in [KERNEL_CE_PT_CLIENT_FIRST, 0xc1e0_7017, KERNEL_CE_PT_CLIENT_LAST] {
+        assert!(is_kernel_ce_pt_client(handle));
+        let mut request = Alloc {
+            root: handle,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert!(!server.client_exists(handle));
+    }
+    // Neighbours of the CE PT range stay usable.
+    for handle in [KERNEL_CE_PT_CLIENT_FIRST - 1, KERNEL_CE_PT_CLIENT_LAST + 1] {
+        assert!(!is_kernel_ce_pt_client(handle));
+        let mut request = Alloc {
+            root: handle,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+            status::OK
+        );
+        assert_eq!(request.new, handle);
+    }
+    let generated = client(&mut server, &mut objects);
+    assert_eq!(generated & !CLIENT_INDEX_MASK, CLIENT_HANDLE_BASE);
+    assert!(!is_kernel_ce_pt_client(generated));
 }
 
 #[test]

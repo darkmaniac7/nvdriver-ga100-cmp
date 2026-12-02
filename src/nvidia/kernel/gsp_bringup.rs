@@ -361,6 +361,8 @@ extern "C" {
     fn nv_rs_fsp_probe_only() -> bool;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gsp_rpc_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gsp_rpc_trylock() -> i32;
     fn nv_rs_gsp_rpc_unlock();
     fn nv_rs_gsp_diag(tag: u32, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_gsp_os_error_log(
@@ -447,6 +449,37 @@ impl GspRpcGuard {
     fn lock() -> Self {
         unsafe { nv_rs_gsp_rpc_lock() };
         Self
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn try_lock_timeout(timeout_ns: u64) -> Option<Self> {
+        if unsafe { nv_rs_gsp_rpc_trylock() } != 0 {
+            return Some(Self);
+        }
+        let t0 = unsafe { nv_rs_clock_ktime_ns() };
+        let deadline = t0.saturating_add(timeout_ns);
+        let mut spins = 0u32;
+        loop {
+            if unsafe { nv_rs_gsp_rpc_trylock() } != 0 {
+                return Some(Self);
+            }
+            spins = spins.wrapping_add(1);
+            let now = unsafe { nv_rs_clock_ktime_ns() };
+            let elapsed_done = if t0 == 0 && now == 0 {
+                spins >= 32
+            } else {
+                now >= deadline
+            };
+            if elapsed_done || spins >= 200_000 {
+                return None;
+            }
+            if spins < 16 {
+                core::hint::spin_loop();
+            } else {
+                unsafe { nv_rs_os_sleep_range_us(20, 50) };
+            }
+        }
     }
 }
 
@@ -6048,11 +6081,13 @@ fn uvm_pt_ce_write_enabled() -> bool {
 
 /// Rings the usermode doorbell for the kernel CE page-table writer (`uvm_pt_ce_write=1`).
 ///
-/// Admits GA100 (`ArchFamily::Ampere`) and discrete GB202 (`ArchFamily::Blackwell2`,
-/// `PMC_BOOT_42` impl `0x2`, `boot_dead == 0`, strictly gated on `uvm_pt_ce_write=1`). On
-/// GB202, probes `NV_VIRTUAL_FUNCTION_TIME_0` (`0x00bb_0080`) before posting the write and
-/// disambiguates aligned `0xbad0_0000..=0xbadf_ffe0` wraps against static `NV_PMC_BOOT_42`
-/// (`0x0000_0a00`). Leaves `ring_usermode_doorbell` untouched for all existing callers.
+/// Strictly gated on `uvm_pt_ce_write=1` for both GA100 (`ArchFamily::Ampere`) and discrete
+/// GB202 (`ArchFamily::Blackwell2`, `PMC_BOOT_42` impl `0x2`, `boot_dead == 0`). Acquires
+/// `GspRpcGuard` with a bounded wait (`CE_PT_DOORBELL_WAIT_NS = 50 ms`) so a busy RPC never
+/// steals the CE completion timeout budget. On GB202, probes `NV_VIRTUAL_FUNCTION_TIME_0`
+/// (`0x00bb_0080`) before posting the write and disambiguates aligned `0xbad0_0000..=0xbadf_ffe0`
+/// wraps against static `NV_PMC_BOOT_42` (`0x0000_0a00`). Leaves `ring_usermode_doorbell`
+/// untouched for all existing callers.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub fn ring_usermode_doorbell_for_ce_pt(
@@ -6062,7 +6097,7 @@ pub fn ring_usermode_doorbell_for_ce_pt(
 ) -> Result<(), u32> {
     use nv_rs_core::gpu::ce_pt_channel::{
         classify_doorbell_time0, doorbell_boot42_confirms_live, doorbell_refuse as r,
-        DoorbellTime0Verdict, GB202_CHIP_IMPLEMENTATION,
+        DoorbellTime0Verdict, CE_PT_DOORBELL_WAIT_NS, GB202_CHIP_IMPLEMENTATION,
     };
     const NVC361_TIME_0: u64 = 0x80;
     const NVC361_NOTIFY_CHANNEL_PENDING: u64 = 0x90;
@@ -6070,7 +6105,12 @@ pub fn ring_usermode_doorbell_for_ce_pt(
     if gpu_id == 0 || generation == 0 {
         return Err(r::INVALID_ARGS);
     }
-    let _guard = GspRpcGuard::lock();
+    if !uvm_pt_ce_write_enabled() {
+        return Err(r::PARAM_DISABLED);
+    }
+    let Some(_guard) = GspRpcGuard::try_lock_timeout(CE_PT_DOORBELL_WAIT_NS) else {
+        return Err(r::RPC_LOCK_TIMEOUT);
+    };
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu(gpu_id) else {
         return Err(r::NO_SESSION);
@@ -6100,9 +6140,6 @@ pub fn ring_usermode_doorbell_for_ce_pt(
             }
         }
         ArchFamily::Blackwell2 => {
-            if !uvm_pt_ce_write_enabled() {
-                return Err(r::PARAM_DISABLED);
-            }
             if session.probed_boot42 == 0
                 || BootId::from_pmc_boot(session.probed_boot0, session.probed_boot42)
                     .implementation
@@ -10927,6 +10964,58 @@ pub(crate) mod tests {
         drop(unsafe { Box::from_raw(pci.cast::<FakePci>()) });
     }
 
+    /// Installs a fake session with explicit `(chip, family, probed_boot42, generation)` for
+    /// cross-module tests (e.g. `ce_pt` init/self-test/teardown on both GA100 and GB202).
+    pub(crate) fn test_install_fake_session_full(
+        gpu_id: u32,
+        generation: u64,
+        chip: GspFirmwareChipFamily,
+        family: ArchFamily,
+        probed_boot42: u32,
+        regs: &[(u64, u32)],
+    ) -> (usize, *mut c_void) {
+        let pci: *mut FakePci = Box::into_raw(Box::default());
+        for &(offset, value) in regs {
+            unsafe { (*pci).bar0_reg_values.insert(offset, value) };
+        }
+        let slot = install_fake_session(gpu_id, generation, pci.cast(), family);
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[slot].chip = chip;
+            pool.sessions[slot].probed_boot42 = probed_boot42;
+        }
+        (slot, pci.cast())
+    }
+
+    pub(crate) fn test_set_session_fatal(slot: usize, fatal: bool) {
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[slot].health.fatal = fatal;
+        }
+    }
+
+    pub(crate) fn test_set_gpu_shutdown_flag(gpu_id: u32, down: bool) {
+        if down {
+            for s in SHUTDOWN_GPUS.iter() {
+                let cur = s.load(Ordering::Acquire);
+                if cur == gpu_id {
+                    break;
+                }
+                if cur == 0
+                    && s.compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    break;
+                }
+            }
+        } else {
+            for s in SHUTDOWN_GPUS.iter() {
+                if s.load(Ordering::Acquire) == gpu_id {
+                    let _ = s.compare_exchange(gpu_id, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
+        }
+    }
+
     /// gems' `.shutdown` contract covers the direct BAR0 work outside the RPC path too
     /// (merge-train S10): once `nv_rs_gsp_mark_shutdown` ran for a GPU, the CE scrubber's
     /// doorbell, the replayable fault registers, the L2 flushes, and nonstall drain leave it
@@ -14035,7 +14124,35 @@ pub(crate) mod tests {
         assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN), Err(r::UNSUPPORTED_FAMILY));
         assert!(pci.bar0_writes.is_empty());
 
-        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        // L4: RPC mutex contention times out cleanly before any BAR0 write
+        pci.bar0_writes.clear();
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[slot].probed_boot42 = GB202_BOOT42;
+        }
+        crate::rmapi_node::test_set_rpc_lock_busy(true);
+        assert_eq!(
+            ring_usermode_doorbell_for_ce_pt(GPU, GEN, TOKEN),
+            Err(r::RPC_LOCK_TIMEOUT)
+        );
+        crate::rmapi_node::test_set_rpc_lock_busy(false);
+        assert!(pci.bar0_writes.is_empty());
+
+        // N2: GA100 arm is ALSO strictly gated on uvm_pt_ce_write=1
         retire_fake_session(slot);
+        let ga_slot = install_fake_session(GPU, GEN, pci.token(), ArchFamily::Ampere);
+        pci.bar0_writes.clear();
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ring_usermode_doorbell_for_ce_pt(GPU, GEN, 0x0004_0007),
+            Err(r::PARAM_DISABLED)
+        );
+        assert!(pci.bar0_writes.is_empty());
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+        assert_eq!(ring_usermode_doorbell_for_ce_pt(GPU, GEN, 0x0004_0007), Ok(()));
+        assert_eq!(pci.bar0_writes, vec![(DOORBELL, 0x0004_0007)]);
+
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        retire_fake_session(ga_slot);
     }
 }

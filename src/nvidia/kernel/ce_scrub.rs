@@ -570,6 +570,10 @@ const _: () = assert!(NV_CHANNEL_ALLOC_PARAMS_BYTES_MAX <= 0x200);
 /// GPU of each slot while it is `Ready` (read by [`available`] without the lock), the session
 /// it is ready in (stored before the GPU is published) and its ready lanes.
 static READY_GPU: [AtomicU32; MAX_SCRUBBERS] = [const { AtomicU32::new(0) }; MAX_SCRUBBERS];
+/// Lock-free active CE/PCE masks per scrubber slot so `ce_pt` picks a disjoint copy engine (L3).
+static SCRUB_ACTIVE_GPU: [AtomicU32; MAX_SCRUBBERS] = [const { AtomicU32::new(0) }; MAX_SCRUBBERS];
+static SCRUB_ACTIVE_PCE_MASK: [AtomicU32; MAX_SCRUBBERS] = [const { AtomicU32::new(0) }; MAX_SCRUBBERS];
+static SCRUB_ACTIVE_CE_MASK: [AtomicU32; MAX_SCRUBBERS] = [const { AtomicU32::new(0) }; MAX_SCRUBBERS];
 static READY_SESSION: [AtomicU64; MAX_SCRUBBERS] = [const { AtomicU64::new(0) }; MAX_SCRUBBERS];
 static READY_MASK: [AtomicU32; MAX_SCRUBBERS] = [const { AtomicU32::new(0) }; MAX_SCRUBBERS];
 /// RC mailboxes, written by [`note_rc`] from the GSP event paths: the GPU a slot watches
@@ -913,14 +917,29 @@ unsafe fn choose_lanes(slot: usize, gpu_id: u32, h_client: u32, params: &mut [u8
             n = 1;
         }
     }
+    // L3: when the CE PT writer is also enabled and >=2 disjoint async scrub lanes exist,
+    // reserve the highest-index async CE for CE PT updates so scrubber and PT writer stay on
+    // disjoint PCEs. At default uvm_pt_ce_write=N this is a no-op.
+    if crate::ce_pt::enabled() && n > 1 {
+        n -= 1;
+    }
+    let mut active_pce = 0u32;
+    let mut active_ce = 0u32;
     let mut k = 0usize;
     while k < n {
         let l = &mut s.lanes[k];
         l.ce = out[k].0;
         l.engine_type = plan::copy_engine_type(out[k].0);
         l.pce_mask = out[k].1;
+        active_pce |= out[k].1;
+        if out[k].0 < 32 {
+            active_ce |= 1u32 << out[k].0;
+        }
         k += 1;
     }
+    SCRUB_ACTIVE_PCE_MASK[slot].store(active_pce, Ordering::Release);
+    SCRUB_ACTIVE_CE_MASK[slot].store(active_ce, Ordering::Release);
+    SCRUB_ACTIVE_GPU[slot].store(if n != 0 { gpu_id } else { 0 }, Ordering::Release);
     n
 }
 
@@ -1438,6 +1457,9 @@ unsafe fn poll_lane(slot: usize, k: usize) -> u64 {
 unsafe fn destroy_channel(slot: usize, gpu_id: u32) -> bool {
     READY_GPU[slot].store(0, Ordering::Release);
     READY_MASK[slot].store(0, Ordering::Release);
+    SCRUB_ACTIVE_GPU[slot].store(0, Ordering::Release);
+    SCRUB_ACTIVE_PCE_MASK[slot].store(0, Ordering::Release);
+    SCRUB_ACTIVE_CE_MASK[slot].store(0, Ordering::Release);
     let s = scrubber(slot);
     let own = s.session != 0 && crate::gsp_bringup::session_generation(gpu_id) == Some(s.session);
     let mut gone = !s.client_unconfirmed;
@@ -3498,6 +3520,32 @@ pub unsafe fn teardown_all_unlocked() {
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_lock`.
+/// Lock-free union of `(pce_mask, ce_bitmask)` currently owned by CE scrubber lanes on `gpu_id`
+/// so `ce_pt` selects a copy engine whose PCEs no scrubber lane uses (L3).
+pub(crate) fn active_pce_and_ce_masks(gpu_id: u32) -> (u32, u32) {
+    if gpu_id == 0 {
+        return (0, 0);
+    }
+    let mut pce = 0u32;
+    let mut ce = 0u32;
+    let mut i = 0usize;
+    while i < MAX_SCRUBBERS {
+        if SCRUB_ACTIVE_GPU[i].load(Ordering::Acquire) == gpu_id {
+            pce |= SCRUB_ACTIVE_PCE_MASK[i].load(Ordering::Acquire);
+            ce |= SCRUB_ACTIVE_CE_MASK[i].load(Ordering::Acquire);
+        }
+        i += 1;
+    }
+    (pce, ce)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_active_masks(slot: usize, gpu_id: u32, pce_mask: u32, ce_mask: u32) {
+    SCRUB_ACTIVE_PCE_MASK[slot].store(pce_mask, Ordering::SeqCst);
+    SCRUB_ACTIVE_CE_MASK[slot].store(ce_mask, Ordering::SeqCst);
+    SCRUB_ACTIVE_GPU[slot].store(gpu_id, Ordering::SeqCst);
+}
+
 pub unsafe fn abandon_tree_of_unstopped_gpu(gpu_id: u32) {
     if gpu_id == 0 || !nv_rs_vram_scrub_ce() {
         return;

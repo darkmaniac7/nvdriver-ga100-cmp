@@ -14,14 +14,21 @@
 //!   `uvm_node::pt_pool_ensure` / `uvm_node::pt_pool_retire`, where `nv_rs_rmapi_lock ->
 //!   nv_rs_uvm_lock` are already held.
 //! - Hot-path `staging_buffer` and `submit_and_wait` run under `nv_rs_uvm_lock` ONLY: they
-//!   NEVER take `nv_rs_rmapi_lock`, perform ZERO heap/DMA allocations, acquire ONLY
-//!   `GspRpcGuard` briefly for `ring_usermode_doorbell_for_ce_pt`, and poll coherent sysmem
-//!   RAM for CE semaphore completion.
-//! - On any runtime error (doorbell refused, RC hit, timeout, shutdown mark, session gone),
-//!   the engine marks itself `Failed`, increments `ce_pt_fallbacks`, and returns `false`
-//!   immediately without running GSP RPC frees on the hot path; the caller seamlessly falls
-//!   back to CPU BAR1 writes, and channel teardown runs cleanly at `teardown_for_pool`.
+//!   NEVER take `nv_rs_rmapi_lock`, perform ZERO heap/DMA allocations, acquire `GspRpcGuard`
+//!   with a bounded wait (`CE_PT_DOORBELL_WAIT_NS`) for `ring_usermode_doorbell_for_ce_pt`,
+//!   and poll coherent sysmem RAM for CE semaphore completion under the scrubber runtime
+//!   watchdog (`4 s` stall / `8 s` max, starting strictly after doorbell return).
+//! - Fail-closed runtime error recovery (modeled on `ce_scrub::fail_lane`, lock-legal under
+//!   `nv_rs_uvm_lock -> GspRpcGuard`): on a refused doorbell (after restoring USERD `GP_PUT`),
+//!   RC hit, or watchdog timeout, sends immediate `STOP_CHANNEL`, re-reads the CE semaphore (if
+//!   reached, the batch completed cleanly and needs no fallback), and frees the GSP-RM client.
+//!   BAR1 fallback runs ONLY after GSP-RM confirms both channel stop and client free; if
+//!   unconfirmed (or during PCI `.shutdown`), returns `SubmitOutcome::UnconfirmedQuarantine` so
+//!   the caller quarantines every pool page named by the batch for the session, links zero
+//!   `PDE0` entries, and fails the operation cleanly instead of reporting success.
 //! - `note_rc`, `quiesce_shutdown_wait`, and `mark_unstopped_gpu` are 100% lock-free atomics.
+//!   `abandon_tree_of_unstopped_gpu` acquires `nv_rs_uvm_lock` under `nv_rs_rmapi_lock` via
+//!   `nv_rs_uvm_ce_pt_abandon` (`uvm_node.c`) right beside `ce_scrub` in `gsp_end_session`.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -32,8 +39,8 @@ use nv_rs_core::gpu::ce_pt_channel as pt;
 use nv_rs_core::gpu::ce_scrub_channel as scrub;
 use nv_rs_core::gpu::gsp_cuda_mem_580::{
     ctrl_cmd, encode_tsg_promote_fault_bufs, AllocMemoryV1301, SetPageDirectoryParams,
-    NV_RAMIN_ALLOC_SIZE, NV_VASPACE_ALLOC_PARAMS_BYTES, SET_PAGE_DIR_CTRL_BYTES,
-    TSG_PROMOTE_FAULT_BUF_BYTES,
+    NV_RAMIN_ALLOC_SIZE, NV_VASPACE_ALLOC_PARAMS_BYTES, ROBUST_CHANNEL_FAST_PATH_ERROR,
+    SET_PAGE_DIR_CTRL_BYTES, TSG_PROMOTE_FAULT_BUF_BYTES,
 };
 use nv_rs_core::rmapi::gsp_route::{
     decode_ga100_work_submit_token, NV_CHANNEL_ALLOC_PARAMS_BYTES_MAX,
@@ -53,6 +60,17 @@ const LOG_READY: u32 = 1;
 const LOG_SETUP_FAILED: u32 = 2;
 const LOG_RUNTIME_FALLBACK: u32 = 3;
 const LOG_TEARDOWN: u32 = 4;
+const LOG_PCE_OVERLAP: u32 = 5;
+const LOG_UNCONFIRMED_QUARANTINE: u32 = 6;
+const LOG_PCE_PROVENANCE: u32 = 7;
+
+mod pce_src {
+    pub const LIVE: u64 = 0;
+    pub const CACHED: u64 = 1;
+    pub const MISMATCH: u64 = 2;
+    pub const LIVE_ZERO: u64 = 3;
+    pub const UNAVAILABLE: u64 = 4;
+}
 
 mod step {
     pub const PROFILE: u64 = 1;
@@ -85,9 +103,41 @@ pub(crate) mod fallback_reason {
     pub const TIMEOUT: u64 = 6;
 }
 
+/// Outcome of a synchronous CE page-table batch submission (`submit_and_wait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitOutcome {
+    /// Hardware released the trailing `FLUSH_ENABLE | FLUSH_TYPE_SYS` CE semaphore at or past
+    /// `ticket`; every copy in the batch is globally visible in VRAM.
+    Done,
+    /// Batch did not complete in hardware AND GSP-RM confirmed channel stop and client free
+    /// (or nothing was published on a retired channel). Caller may safely rewrite every op over
+    /// BAR1 and sync before linking new `PDE0`s.
+    FallbackBar1,
+    /// Channel stop/free was NOT confirmed by GSP-RM (or the GPU is shutting down). Hardware may
+    /// still execute the queued batch later. Caller MUST quarantine every pool page named by the
+    /// batch for the session, link zero `PDE0` entries, and fail the operation cleanly.
+    UnconfirmedQuarantine,
+}
+
+/// Outcome of `init_for_pool` indicating whether `test_fb` may safely return to `VidPtPool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitOutcome {
+    /// Channel is live and passed the 2-batch self-test; `test_fb` is zeroed and safe to free.
+    Ready,
+    /// Writer disabled or skipped before touching `test_fb`; `test_fb` is safe to free.
+    NotAttempted,
+    /// Setup or self-test failed, and channel stop/free was confirmed (or self-test never ran);
+    /// `test_fb` is zeroed and safe to free.
+    FailedConfirmed,
+    /// Self-test ran and failed, and channel stop/free was NOT confirmed; caller MUST leak
+    /// `test_fb` out of `VidPtPool` for the session without touching it.
+    FailedUnconfirmed,
+}
+
 extern "C" {
     fn nv_rs_uvm_pt_ce_write() -> bool;
     fn nv_rs_uvm_ce_pt_log(gpu_id: u32, event: u32, a: u64, b: u64, c: u64, d: u64);
+    fn nv_rs_uvm_ce_pt_abandon(gpu_id: u32);
     fn nv_rs_gsp_diag(tag: u32, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_gsp_vas_replay() -> bool;
     fn nv_rs_ce_scrub_wmb();
@@ -114,6 +164,8 @@ struct CePtEngine {
     state: State,
     profile: pt::CePtChipProfile,
     h_client: u32,
+    channel_created: bool,
+    client_unconfirmed: bool,
     ce: u32,
     engine_type: u32,
     pce_mask: u32,
@@ -136,6 +188,7 @@ struct CePtEngine {
     mthd_bytes: u64,
     mthd_stride: u64,
     tree_live: bool,
+    tree_kept: bool,
     tree_session: u64,
     gp_put: u32,
     next_ticket: u32,
@@ -152,6 +205,8 @@ impl CePtEngine {
         state: State::Idle,
         profile: pt::CePtChipProfile::ga100(),
         h_client: 0,
+        channel_created: false,
+        client_unconfirmed: false,
         ce: 0,
         engine_type: 0,
         pce_mask: 0,
@@ -174,6 +229,7 @@ impl CePtEngine {
         mthd_bytes: 0,
         mthd_stride: 0,
         tree_live: false,
+        tree_kept: false,
         tree_session: 0,
         gp_put: 0,
         next_ticket: 1,
@@ -185,6 +241,7 @@ impl CePtEngine {
 
     fn clear_channel(&mut self) {
         self.h_client = 0;
+        self.channel_created = false;
         self.ce = 0;
         self.engine_type = 0;
         self.pce_mask = 0;
@@ -265,6 +322,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Snapshot of global `(ce_pt_ops, ce_pt_bytes, ce_pt_ns, ce_pt_fallbacks)` telemetry.
+#[cfg(test)]
 #[inline]
 pub(crate) fn telemetry_snapshot() -> (u64, u64, u64, u64) {
     (
@@ -333,10 +391,32 @@ unsafe fn userd_word(e: &CePtEngine, byte_off: u64) -> *mut u32 {
     e.userd_cpu.add(byte_off as usize).cast::<u32>()
 }
 
+#[inline]
+unsafe fn disarm_rc_slot(slot: usize) {
+    RC_ARMED[slot].store(0, Ordering::Release);
+    RC_GPU[slot].store(0, Ordering::Release);
+    RC_HIT[slot].store(0, Ordering::Release);
+}
+
+#[inline]
+unsafe fn channel_owned_for_rpc(e: &CePtEngine, gpu_id: u32) -> bool {
+    if e.session == 0
+        || crate::gsp_bringup::is_gpu_shutdown(gpu_id)
+        || crate::gsp_bringup::session_is_fatal(gpu_id)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if test_hooks::sim_rpc_active() {
+        return !test_hooks::sim_session_unowned();
+    }
+    crate::gsp_bringup::session_generation(gpu_id) == Some(e.session)
+}
+
 /// Lock-free readiness check for `(gpu_id, session)`.
 #[inline]
 pub(crate) fn is_ready(gpu_id: u32, session: u64) -> bool {
-    if gpu_id == 0 || session == 0 {
+    if gpu_id == 0 || session == 0 || !enabled() {
         return false;
     }
     let mut i = 0usize;
@@ -355,7 +435,7 @@ pub(crate) fn is_ready(gpu_id: u32, session: u64) -> bool {
 /// Returns `(staging_cpu, staging_phys, zero_page_phys)` when the CE PT engine for
 /// `(gpu_id, session)` is ready. Caller holds `nv_rs_uvm_lock`.
 pub(crate) unsafe fn staging_buffer(gpu_id: u32, session: u64) -> Option<(*mut u8, u64, u64)> {
-    if !is_ready(gpu_id, session) {
+    if !enabled() || !is_ready(gpu_id, session) {
         return None;
     }
     let slot = slot_of(gpu_id)?;
@@ -377,8 +457,11 @@ pub(crate) unsafe fn staging_buffer(gpu_id: u32, session: u64) -> Option<(*mut u
 /// Lock-free Row 5 RC isolation hook called by `gsp_bringup::handle_rc_record`.
 /// Returns `true` if `(gpu_id, chid, engine_type)` matched an armed internal CE PT channel
 /// (suppressing forwarding into user-channel `rc_notify_targets`).
+///
+/// L5: skips `ROBUST_CHANNEL_FAST_PATH_ERROR` (returns `false`, matching `ce_scrub::note_rc` and
+/// stock `kernel_gsp.c:606-611`), because a FAST_PATH record is not a channel kill.
 pub(crate) fn note_rc(gpu_id: u32, chid: u32, engine_type: u32, except_type: u32) -> bool {
-    if gpu_id == 0 {
+    if gpu_id == 0 || except_type == ROBUST_CHANNEL_FAST_PATH_ERROR {
         return false;
     }
     let mut i = 0usize;
@@ -399,8 +482,9 @@ pub(crate) fn note_rc(gpu_id: u32, chid: u32, engine_type: u32, except_type: u32
     false
 }
 
-/// Lock-free marker called when GSP-RM teardown could not verify GPU stop: the next slot
-/// reclaim/teardown abandons `CE_PT_PAGE_TREES[slot]` instead of freeing its pages.
+/// Sticky lock-free marker set when GSP-RM teardown could not verify GPU stop (never cleared
+/// by later `init_for_pool` calls): ensures `CE_PT_PAGE_TREES[slot]` is abandoned rather than
+/// freed if the GPU could still walk it.
 pub(crate) fn mark_unstopped_gpu(gpu_id: u32) {
     if gpu_id == 0 {
         return;
@@ -432,20 +516,47 @@ fn gpu_marked_unstopped(gpu_id: u32) -> bool {
     false
 }
 
-fn clear_unstopped_gpu(gpu_id: u32) {
+/// M1: Called by `rmapi_node::gsp_end_session` right beside `ce_scrub::abandon_tree_of_unstopped_gpu`
+/// when GSP-RM could not be verified stopped. Marks `gpu_id` unstopped (sticky) and takes
+/// `nv_rs_uvm_lock` under `nv_rs_rmapi_lock` via `nv_rs_uvm_ce_pt_abandon` (`uvm_node.c`) to
+/// abandon any kept CE PT sysmem page tree immediately without freeing its pages.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and NOT `nv_rs_uvm_lock`.
+#[inline(never)]
+pub(crate) unsafe fn abandon_tree_of_unstopped_gpu(gpu_id: u32) {
     if gpu_id == 0 {
         return;
     }
-    for slot in CE_PT_UNSTOPPED_GPU.iter() {
-        if slot.load(Ordering::Acquire) == gpu_id {
-            let _ = slot.compare_exchange(gpu_id, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+    mark_unstopped_gpu(gpu_id);
+    nv_rs_uvm_ce_pt_abandon(gpu_id);
+}
+
+/// Inner body of [`abandon_tree_of_unstopped_gpu`], invoked from `nv_rs_uvm_ce_pt_abandon_locked`
+/// with `nv_rs_uvm_lock` held.
+#[inline(never)]
+pub(crate) unsafe fn abandon_tree_of_unstopped_gpu_locked(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    mark_unstopped_gpu(gpu_id);
+    let Some(slot) = slot_of(gpu_id) else {
+        return;
+    };
+    let e = engine_mut(slot);
+    if e.tree_live {
+        crate::uvm_node::abandon_ce_pt_page_tree(slot);
+        e.tree_live = false;
+        e.tree_kept = false;
+        e.tree_session = 0;
     }
 }
 
-/// Lock-free PCI `.shutdown` quiesce wait called from `nv_rs_gsp_mark_shutdown` right before
-/// `pci_clear_master`: clears readiness immediately and bounds-waits up to 20 ms for any
-/// synchronous in-flight CE PT batch to finish its hardware DMA.
+/// Lock-free PCI `.shutdown` quiesce wait called from `nv_rs_gsp_mark_shutdown` after marking
+/// `gpu_id` shut down and before `pci_clear_master`: clears readiness immediately so no new
+/// batch starts, then waits up to `CE_PT_SHUTDOWN_QUIESCE_NS` (20 ms) while any already-in-flight
+/// waiter continues polling its CE semaphore for up to `CE_PT_SHUTDOWN_QUIESCE_NS` before clearing
+/// `CE_PT_IN_FLIGHT` (skipping BAR1 fallback on shutdown).
 pub(crate) fn quiesce_shutdown_wait(gpu_id: u32) {
     let mut i = 0usize;
     while i < MAX_CE_PT_GPUS {
@@ -455,7 +566,7 @@ pub(crate) fn quiesce_shutdown_wait(gpu_id: u32) {
         }
         i += 1;
     }
-    let deadline = unsafe { ktime_ns() }.saturating_add(pt::CE_PT_SHUTDOWN_QUIESCE_NS);
+    let deadline = unsafe { ktime_ns() }.saturating_add(effective_shutdown_quiesce_ns());
     let mut polls = 0u32;
     loop {
         polls = polls.wrapping_add(1);
@@ -504,6 +615,10 @@ unsafe fn rm_control(
     cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    #[cfg(test)]
+    if let Some(st) = test_hooks::on_sim_rm_control(gpu_id, h_client, h_object, cmd, params) {
+        return st;
+    }
     let mut top = [0u8; 0x20];
     wr32(&mut top, 0x00, h_client);
     wr32(&mut top, 0x04, h_object);
@@ -515,6 +630,10 @@ unsafe fn rm_control(
 
 #[inline(never)]
 unsafe fn rm_free(gpu_id: u32, h_client: u32, h_parent: u32, h_object: u32) -> NvStatus {
+    #[cfg(test)]
+    if let Some(st) = test_hooks::on_sim_rm_free(gpu_id, h_client, h_parent, h_object) {
+        return st;
+    }
     let mut top = [0u8; 0x10];
     wr32(&mut top, 0x00, h_client);
     wr32(&mut top, 0x04, h_parent);
@@ -558,6 +677,33 @@ unsafe fn rm_register_sysmem_page(
         .unwrap_or(status::INVALID_STATE)
 }
 
+#[inline]
+unsafe fn alloc_dma_for_pt(gpu_id: u32, session: u64, size: usize) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if let Some(res) = test_hooks::alloc_mock_dma(size) {
+        return Some(res);
+    }
+    crate::gsp_bringup::alloc_session_dma_in(gpu_id, session, size)
+}
+
+#[inline]
+unsafe fn dma_cpu_ptr_for_pt(gpu_id: u32, handle: u64) -> Option<(*mut u8, usize)> {
+    #[cfg(test)]
+    if let Some(res) = test_hooks::mock_dma_cpu_ptr(handle) {
+        return Some(res);
+    }
+    crate::gsp_bringup::session_dma_cpu_ptr(gpu_id, handle)
+}
+
+#[inline]
+unsafe fn free_dma_for_pt(gpu_id: u32, handle: u64) {
+    #[cfg(test)]
+    if test_hooks::free_mock_dma(handle) {
+        return;
+    }
+    crate::gsp_bringup::free_session_dma(gpu_id, handle);
+}
+
 #[inline(never)]
 unsafe fn query_token(gpu_id: u32, h_client: u32, h_channel: u32) -> Option<u32> {
     let mut b = [0u8; pt::WORK_SUBMIT_TOKEN_BYTES];
@@ -585,11 +731,11 @@ unsafe fn query_token(gpu_id: u32, h_client: u32, h_channel: u32) -> Option<u32>
     None
 }
 
-/// Queries `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`) for logical copy engine `ce`.
-/// Matches `wt-gb202-ce-scrub` `ce_scrub::query_pce_mask` exactly: on GB202
-/// (`use_blackwell_cache`), a live `OK` returning `0` stays `0`, a live non-zero mask that
-/// disagrees with `ce_pt_pce_mask_cached` fails that LCE closed (`Some(0)`), and a failed live
-/// `0x2080_2a02` falls back to the cached Blackwell CE mapping plan from `GSP_GPU_META`.
+/// Queries `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`) for logical copy engine `ce`
+/// and emits per-LCE provenance (`LOG_PCE_PROVENANCE`, D6):
+/// - On GB202 (`use_blackwell_cache`): a live `OK` returning `0` stays `0`, a live non-zero mask
+///   that disagrees with `ce_pt_pce_mask_cached` fails that LCE closed (`Some(0)`), and a failed
+///   live `0x2080_2a02` falls back to the cached Blackwell CE mapping plan from `GSP_GPU_META`.
 #[inline(never)]
 unsafe fn query_pce_mask(
     gpu_id: u32,
@@ -608,25 +754,79 @@ unsafe fn query_pce_mask(
         scrub::CMD_CE_GET_CE_PCE_MASK,
         &mut q,
     );
+    let planned = if use_blackwell_cache {
+        crate::rmapi_node::ce_pt_pce_mask_cached(gpu_id, ce)
+    } else {
+        None
+    };
+    let plan_u64 = u64::from(planned.unwrap_or(0));
     if st == NvStatus::OK {
         let live = scrub::decode_ce_pce_mask(&q);
-        if use_blackwell_cache {
-            if let Some(m) = live {
-                if m != 0 {
-                    let planned = crate::rmapi_node::ce_pt_pce_mask_cached(gpu_id, ce);
-                    if planned != Some(m) {
-                        return Some(0);
-                    }
-                }
+        if let Some(m) = live {
+            let packed = (u64::from(m) << 32) | plan_u64;
+            if m == 0 {
+                nv_rs_uvm_ce_pt_log(
+                    gpu_id,
+                    LOG_PCE_PROVENANCE,
+                    u64::from(ce),
+                    u64::from(st.0),
+                    packed,
+                    pce_src::LIVE_ZERO,
+                );
+                return Some(0);
             }
+            if use_blackwell_cache && planned != Some(m) {
+                nv_rs_uvm_ce_pt_log(
+                    gpu_id,
+                    LOG_PCE_PROVENANCE,
+                    u64::from(ce),
+                    u64::from(st.0),
+                    packed,
+                    pce_src::MISMATCH,
+                );
+                return Some(0);
+            }
+            nv_rs_uvm_ce_pt_log(
+                gpu_id,
+                LOG_PCE_PROVENANCE,
+                u64::from(ce),
+                u64::from(st.0),
+                packed,
+                pce_src::LIVE,
+            );
+            return Some(m);
         }
-        return live;
+        nv_rs_uvm_ce_pt_log(
+            gpu_id,
+            LOG_PCE_PROVENANCE,
+            u64::from(ce),
+            u64::from(st.0),
+            plan_u64,
+            pce_src::UNAVAILABLE,
+        );
+        return None;
     }
     if use_blackwell_cache {
-        if let Some(cached) = crate::rmapi_node::ce_pt_pce_mask_cached(gpu_id, ce) {
+        if let Some(cached) = planned {
+            nv_rs_uvm_ce_pt_log(
+                gpu_id,
+                LOG_PCE_PROVENANCE,
+                u64::from(ce),
+                u64::from(st.0),
+                plan_u64,
+                pce_src::CACHED,
+            );
             return Some(cached);
         }
     }
+    nv_rs_uvm_ce_pt_log(
+        gpu_id,
+        LOG_PCE_PROVENANCE,
+        u64::from(ce),
+        u64::from(st.0),
+        plan_u64,
+        pce_src::UNAVAILABLE,
+    );
     None
 }
 
@@ -640,6 +840,7 @@ unsafe fn claim_slot(gpu_id: u32) -> Option<usize> {
         e.gpu_id = gpu_id;
         e.session = 0;
         e.state = State::Idle;
+        e.client_unconfirmed = false;
         return Some(i);
     }
     let mut i = 0usize;
@@ -651,8 +852,7 @@ unsafe fn claim_slot(gpu_id: u32) -> Option<usize> {
                 live.is_some_and(|g| g == e.session || (e.tree_live && g == e.tree_session));
             if !holds_live {
                 CE_PT_READY_GPU[i].store(0, Ordering::Release);
-                RC_GPU[i].store(0, Ordering::Release);
-                RC_ARMED[i].store(0, Ordering::Release);
+                disarm_rc_slot(i);
                 if e.tree_live {
                     if gpu_marked_unstopped(e.gpu_id) {
                         crate::uvm_node::abandon_ce_pt_page_tree(i);
@@ -660,8 +860,11 @@ unsafe fn claim_slot(gpu_id: u32) -> Option<usize> {
                         crate::uvm_node::destroy_ce_pt_page_tree(i);
                     }
                     e.tree_live = false;
+                    e.tree_kept = false;
+                    e.tree_session = 0;
                 }
                 e.clear_channel();
+                e.client_unconfirmed = false;
                 e.gpu_id = gpu_id;
                 e.session = 0;
                 e.state = State::Idle;
@@ -677,72 +880,102 @@ unsafe fn claim_slot(gpu_id: u32) -> Option<usize> {
     None
 }
 
-/// Frees GSP-RM client objects and session DMA for `slot`. Keeps RC mailbox armed across
-/// `STOP_CHANNEL` and `rm_free` (Row 5 invariant) and performs TLB-before-L2-evict on GB202
-/// before freeing session DMA.
+/// Frees GSP-RM client objects and session DMA for `slot`, modeled on `ce_scrub::destroy_channel`.
+///
+/// M1 invariant: when the client cannot be freed (fatal, shut-down, or stale session, or
+/// `STOP_CHANNEL` / `rm_free` returns non-OK), sets `gone = false` and KEEPS the sysmem page
+/// tree (`tree_kept = true`), session DMA, and Row 5 RC mailbox intact so an unstopped GPU
+/// channel can never walk freed host memory or leak RCs to user channels. Returns `gone`
+/// (`true` only when the channel is verifiably stopped and freed).
 #[inline(never)]
-unsafe fn destroy_channel(slot: usize, gpu_id: u32) {
+unsafe fn destroy_channel(
+    slot: usize,
+    gpu_id: u32,
+    skip_stop: bool,
+    prior_stop_ok: bool,
+) -> bool {
     CE_PT_READY_GPU[slot].store(0, Ordering::Release);
     CE_PT_READY_SESSION[slot].store(0, Ordering::Release);
     let e = engine_mut(slot);
-    let own = e.session != 0
-        && crate::gsp_bringup::session_generation(gpu_id) == Some(e.session)
-        && !crate::gsp_bringup::is_gpu_shutdown(gpu_id)
-        && !crate::gsp_bringup::session_is_fatal(gpu_id);
+    let own = channel_owned_for_rpc(e, gpu_id);
     let cl = e.h_client;
-    let mut gone = !own || cl == 0;
-    if own && cl != 0 {
-        let mut immediate = [1u8; 1];
-        let _ = rm_control(
-            gpu_id,
-            cl,
-            pt::H_PT_CHANNEL,
-            scrub::CMD_STOP_CHANNEL,
-            &mut immediate,
-        );
-        let st = rm_free(gpu_id, cl, cl, cl);
-        gone = st == NvStatus::OK;
+    let mut gone = !e.client_unconfirmed;
+    if cl != 0 {
+        if !own {
+            gone = false;
+        } else {
+            let stop_ok = if skip_stop {
+                prior_stop_ok
+            } else if e.channel_created {
+                let mut immediate = [1u8; 1];
+                rm_control(
+                    gpu_id,
+                    cl,
+                    pt::H_PT_CHANNEL,
+                    scrub::CMD_STOP_CHANNEL,
+                    &mut immediate,
+                ) == NvStatus::OK
+            } else {
+                true
+            };
+            let free_st = rm_free(gpu_id, cl, cl, cl);
+            if !stop_ok || free_st != NvStatus::OK {
+                gone = false;
+            }
+        }
     }
-    // Disarm RC mailbox strictly AFTER STOP_CHANNEL and rm_free (Row 5).
-    RC_ARMED[slot].store(0, Ordering::Release);
-    RC_GPU[slot].store(0, Ordering::Release);
-    RC_HIT[slot].store(0, Ordering::Release);
 
     if gone {
-        if e.profile.evict_l2_on_sysmem_free && own {
+        // Disarm RC mailbox strictly AFTER confirmed STOP_CHANNEL and rm_free (Row 5 + M1).
+        disarm_rc_slot(slot);
+        // D2: honor flush_gpu_l2_sysmem's contract. On GB202, a failed L2 sysmem evict means
+        // dirty GPU L2 lines may still target cached USERD/RAMIN/method DMA or sysmem PT pages,
+        // so those buffers MUST be quarantined (never freed back to Linux).
+        let evict_ok = if e.profile.evict_l2_on_sysmem_free && own {
             if e.tree_live {
                 if let Some(root) = crate::uvm_node::ce_pt_page_tree_root(slot) {
                     crate::rmapi_node::flush_gpu_tlb_aperture(gpu_id, root, false);
                 }
             }
-            let _ = crate::rmapi_node::flush_gpu_l2_sysmem(
+            crate::rmapi_node::flush_gpu_l2_sysmem(
                 gpu_id,
                 crate::gsp_bringup::evict_reason::UVM_DESTROY,
                 pt::H_PT_CHANNEL,
-            );
-        }
-        if own {
+            )
+        } else {
+            true
+        };
+        if own && evict_ok {
             for h in [e.ring_dma, e.staging_dma, e.userd_dma, e.inst_dma, e.mthd_dma] {
                 if h != 0 {
-                    crate::gsp_bringup::free_session_dma(gpu_id, h);
+                    free_dma_for_pt(gpu_id, h);
                 }
             }
         }
-        if e.tree_live {
-            if gpu_marked_unstopped(gpu_id) {
+        if e.tree_live && !e.tree_kept {
+            if !evict_ok || gpu_marked_unstopped(gpu_id) {
                 crate::uvm_node::abandon_ce_pt_page_tree(slot);
             } else {
                 crate::uvm_node::destroy_ce_pt_page_tree(slot);
             }
             e.tree_live = false;
+            e.tree_session = 0;
         }
+    } else if e.tree_live {
+        // Unconfirmed stop/free: keep page tree, DMA, and RC mailbox until session teardown
+        // verifies GPU stop (or `abandon_tree_of_unstopped_gpu` abandons it permanently).
+        e.tree_kept = true;
     }
+
+    e.client_unconfirmed = !gone;
     e.clear_channel();
+    gone
 }
 
 /// Initializes the per-GPU CE page-table channel when `uvm_pt_ce_write=1` and a `VidPtPool`
-/// becomes active. Runs a guard-banded DMA copy self-test on `(test_fb_phys, test_io)`
-/// before marking the engine `Ready`; any failure cleans up and falls back seamlessly to BAR1.
+/// becomes active. Runs a two-batch guard-banded DMA copy self-test on `(test_fb_phys, test_io)`
+/// before marking the engine `Ready`; any failure cleans up fail-closed and reports whether
+/// `test_fb_phys` may safely return to `VidPtPool`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
@@ -752,25 +985,45 @@ pub(crate) unsafe fn init_for_pool(
     session: u64,
     test_fb_phys: u64,
     test_io: *mut c_void,
-) -> bool {
+) -> InitOutcome {
     if !enabled() || gpu_id == 0 || session == 0 || test_fb_phys == 0 || test_io.is_null() {
-        return false;
+        return InitOutcome::NotAttempted;
     }
     if crate::gsp_bringup::is_gpu_shutdown(gpu_id) || crate::gsp_bringup::session_is_fatal(gpu_id) {
-        return false;
+        return InitOutcome::NotAttempted;
     }
-    clear_unstopped_gpu(gpu_id);
     let Some(slot) = claim_slot(gpu_id) else {
-        return false;
+        return InitOutcome::NotAttempted;
     };
     {
         let e = engine_mut(slot);
         if e.session == session && e.state == State::Ready {
-            return true;
+            return InitOutcome::Ready;
+        }
+        if e.tree_live && e.tree_kept && e.tree_session == session {
+            // Earlier channel in this session had an unconfirmed free and may still walk its kept
+            // page tree: refuse a new channel until the session ends (ce_scrub::init_gpu parity).
+            e.session = session;
+            e.state = State::Failed;
+            return InitOutcome::NotAttempted;
         }
         if e.h_client != 0 {
-            destroy_channel(slot, gpu_id);
+            let _ = destroy_channel(slot, gpu_id, false, true);
         }
+        // Any remaining page tree belongs to an earlier session: abandon if the GPU was marked
+        // unstopped (sticky), otherwise destroy now that that session ended cleanly.
+        if e.tree_live {
+            if gpu_marked_unstopped(gpu_id) {
+                crate::uvm_node::abandon_ce_pt_page_tree(slot);
+            } else {
+                crate::uvm_node::destroy_ce_pt_page_tree(slot);
+            }
+            e.tree_live = false;
+            e.tree_kept = false;
+            e.tree_session = 0;
+        }
+        disarm_rc_slot(slot);
+        e.client_unconfirmed = false;
         e.session = session;
         e.state = State::Failed;
         e.ops_total = 0;
@@ -781,6 +1034,9 @@ pub(crate) unsafe fn init_for_pool(
 
     match setup_inner(slot, gpu_id, session, test_fb_phys, test_io) {
         Ok(()) => {
+            // Re-zero the temporary page cleanly before returning it to the pool.
+            nv_rs_uvm_pt_io_zero(test_io);
+            nv_rs_uvm_pt_io_flush(test_io);
             let e = engine_mut(slot);
             e.state = State::Ready;
             CE_PT_READY_SESSION[slot].store(session, Ordering::Release);
@@ -800,11 +1056,12 @@ pub(crate) unsafe fn init_for_pool(
                 u64::from(e.chid),
                 u64::from(e.runlist),
             );
-            true
+            InitOutcome::Ready
         }
         Err((s_step, st, detail)) => {
             let ce = engine_mut(slot).ce;
-            destroy_channel(slot, gpu_id);
+            // L2: stop and confirm channel FIRST before touching test_io or handing test_fb back.
+            let confirmed = destroy_channel(slot, gpu_id, false, true);
             engine_mut(slot).state = State::Failed;
             nv_rs_gsp_diag(
                 DIAG_CE_PT_INIT,
@@ -821,7 +1078,18 @@ pub(crate) unsafe fn init_for_pool(
                 detail,
                 u64::from(ce),
             );
-            false
+            if s_step == step::SELFTEST {
+                if confirmed {
+                    nv_rs_uvm_pt_io_zero(test_io);
+                    nv_rs_uvm_pt_io_flush(test_io);
+                    InitOutcome::FailedConfirmed
+                } else {
+                    // Channel may still write test_fb: leave test_io untouched and leak test_fb!
+                    InitOutcome::FailedUnconfirmed
+                }
+            } else {
+                InitOutcome::FailedConfirmed
+            }
         }
     }
 }
@@ -862,7 +1130,7 @@ unsafe fn setup_inner(
     let mut attempt = 0u32;
     while attempt < pt::CE_PT_CLIENT_ATTEMPTS {
         let cand = pt::ce_pt_client_handle(slot as u32, attempt);
-        let st = rm_alloc(gpu_id, cand, cand, cand, scrub::NV01_ROOT, &mut []);
+        let st = rm_alloc(gpu_id, cand, cand, cand, scrub::NV01_ROOT, &mut params[..pt::CLIENT_ALLOC_PARAMS_BYTES]);
         if st == NvStatus::OK {
             cl = cand;
             break;
@@ -912,10 +1180,7 @@ unsafe fn setup_inner(
         return Err((step::SUBDEVICE, st, 0));
     }
 
-    // 3. Discover async non-GRCE Copy Engine:
-    //    - GA100: 0x2080_2a0a + live 0x2080_2a02
-    //    - GB202: gsp_exec_blackwell_ce_all_caps (0x2080_2a0b + ce_stubbed_mask strip + present
-    //      rebuild) + 0x2080_2a02 with cached Blackwell PCE-mask fallback/verification.
+    // 3. Discover async non-GRCE Copy Engine with PCEs disjoint from active CE scrub lanes (L3).
     scrub::zero_params(&mut params[..scrub::CE_GET_ALL_CAPS_BYTES]);
     let caps_st = crate::rmapi_node::ce_pt_all_caps(
         gpu_id,
@@ -925,14 +1190,28 @@ unsafe fn setup_inner(
         &mut params[..scrub::CE_GET_ALL_CAPS_BYTES],
     );
     let caps_slice = (caps_st == NvStatus::OK).then_some(&params[..scrub::CE_GET_ALL_CAPS_BYTES]);
-    let Some((ce, pce_mask)) = pt::select_pt_ce(
+    let (avoid_pce, avoid_ce) = crate::ce_scrub::active_pce_and_ce_masks(gpu_id);
+    let Some((ce, pce_mask, overlapped)) = pt::select_pt_ce(
         &profile,
         caps_slice,
+        avoid_pce,
+        avoid_ce,
         |eng| crate::rmapi_node::ce_scrub_runlist(gpu_id, eng).is_some(),
         |ce_idx| query_pce_mask(gpu_id, cl, ce_idx, profile.use_blackwell_ce_caps),
     ) else {
-        return Err((step::CE_SELECT, caps_st, 0));
+        let detail = (u64::from(avoid_pce) << 32) | u64::from(avoid_ce);
+        return Err((step::CE_SELECT, caps_st, detail));
     };
+    if overlapped {
+        nv_rs_uvm_ce_pt_log(
+            gpu_id,
+            LOG_PCE_OVERLAP,
+            u64::from(ce),
+            u64::from(pce_mask),
+            u64::from(avoid_pce),
+            u64::from(avoid_ce),
+        );
+    }
     let engine_type = pt::pt_copy_engine_type(ce);
     {
         let e = engine_mut(slot);
@@ -943,60 +1222,58 @@ unsafe fn setup_inner(
 
     // 4. Allocate session DMA: 16 KiB ring (includes permanent 4 KiB zero page),
     //    256 KiB staging buffer, 4 KiB USERD, RAMIN instance, 2x fault method buffers.
-    let (ring_dma, ring_phys) =
-        crate::gsp_bringup::alloc_session_dma_in(gpu_id, session, pt::CE_PT_RING_BYTES as usize)
-            .ok_or((step::DMA, status::NO_MEMORY, pt::CE_PT_RING_BYTES))?;
+    let (ring_dma, ring_phys) = alloc_dma_for_pt(gpu_id, session, pt::CE_PT_RING_BYTES as usize)
+        .ok_or((step::DMA, status::NO_MEMORY, pt::CE_PT_RING_BYTES))?;
     engine_mut(slot).ring_dma = ring_dma;
     engine_mut(slot).ring_phys = ring_phys;
 
-    let (staging_dma, staging_phys) = crate::gsp_bringup::alloc_session_dma_in(
-        gpu_id,
-        session,
-        pt::CE_PT_STAGING_BYTES,
-    )
-    .ok_or((step::DMA, status::NO_MEMORY, pt::CE_PT_STAGING_BYTES as u64))?;
+    let (staging_dma, staging_phys) =
+        alloc_dma_for_pt(gpu_id, session, pt::CE_PT_STAGING_BYTES)
+            .ok_or((step::DMA, status::NO_MEMORY, pt::CE_PT_STAGING_BYTES as u64))?;
     engine_mut(slot).staging_dma = staging_dma;
     engine_mut(slot).staging_phys = staging_phys;
 
-    let (userd_dma, userd_phys) = crate::gsp_bringup::alloc_session_dma_in(
-        gpu_id,
-        session,
-        scrub::SCRUB_USERD_BYTES as usize,
-    )
-    .ok_or((step::DMA, status::NO_MEMORY, scrub::SCRUB_USERD_BYTES))?;
+    let (userd_dma, userd_phys) =
+        alloc_dma_for_pt(gpu_id, session, scrub::SCRUB_USERD_BYTES as usize)
+            .ok_or((step::DMA, status::NO_MEMORY, scrub::SCRUB_USERD_BYTES))?;
     engine_mut(slot).userd_dma = userd_dma;
     engine_mut(slot).userd_phys = userd_phys;
 
     let inst_bytes = align_up_4k(NV_RAMIN_ALLOC_SIZE);
-    let (inst_dma, inst_phys) =
-        crate::gsp_bringup::alloc_session_dma_in(gpu_id, session, inst_bytes as usize)
-            .ok_or((step::DMA, status::NO_MEMORY, inst_bytes))?;
+    let (inst_dma, inst_phys) = alloc_dma_for_pt(gpu_id, session, inst_bytes as usize)
+        .ok_or((step::DMA, status::NO_MEMORY, inst_bytes))?;
     engine_mut(slot).inst_dma = inst_dma;
     engine_mut(slot).inst_phys = inst_phys;
 
     let mthd_total = 2 * mthd_stride;
-    let (mthd_dma, mthd_phys) =
-        crate::gsp_bringup::alloc_session_dma_in(gpu_id, session, mthd_total as usize)
-            .ok_or((step::DMA, status::NO_MEMORY, mthd_total))?;
+    let (mthd_dma, mthd_phys) = alloc_dma_for_pt(gpu_id, session, mthd_total as usize)
+        .ok_or((step::DMA, status::NO_MEMORY, mthd_total))?;
     engine_mut(slot).mthd_dma = mthd_dma;
     engine_mut(slot).mthd_phys = mthd_phys;
 
-    // Verify 4 KiB alignment and CE physical address limit on all session DMA buffers.
-    if (ring_phys | staging_phys | userd_phys | inst_phys | mthd_phys) & 0xfff != 0 {
-        return Err((step::DMA, status::INVALID_ADDRESS, ring_phys));
+    // D8: verify 4 KiB alignment on all 5 session DMA buffers (5-bit mismatch mask in detail)
+    // and verify CE physical address limits on ring_phys and staging_phys (the buffers addressed
+    // by physical CE DMA source/ring offsets).
+    let align_bad = u64::from((ring_phys & 0xfff) != 0)
+        | (u64::from((staging_phys & 0xfff) != 0) << 1)
+        | (u64::from((userd_phys & 0xfff) != 0) << 2)
+        | (u64::from((inst_phys & 0xfff) != 0) << 3)
+        | (u64::from((mthd_phys & 0xfff) != 0) << 4);
+    if align_bad != 0 {
+        return Err((step::DMA, status::INVALID_ADDRESS, align_bad));
     }
     let addr_lim = profile.ce_addr_limit();
     if staging_phys.checked_add(pt::CE_PT_STAGING_BYTES as u64).is_none_or(|e| e > addr_lim)
         || ring_phys.checked_add(pt::CE_PT_RING_BYTES).is_none_or(|e| e > addr_lim)
     {
-        return Err((step::DMA, status::INVALID_ADDRESS, staging_phys));
+        return Err((step::DMA, status::INVALID_LIMIT, staging_phys));
     }
 
-    let (ring_cpu, ring_len) = crate::gsp_bringup::session_dma_cpu_ptr(gpu_id, ring_dma)
+    let (ring_cpu, ring_len) = dma_cpu_ptr_for_pt(gpu_id, ring_dma)
         .ok_or((step::DMA, status::INVALID_STATE, ring_dma))?;
-    let (staging_cpu, staging_len) = crate::gsp_bringup::session_dma_cpu_ptr(gpu_id, staging_dma)
+    let (staging_cpu, staging_len) = dma_cpu_ptr_for_pt(gpu_id, staging_dma)
         .ok_or((step::DMA, status::INVALID_STATE, staging_dma))?;
-    let (userd_cpu, userd_len) = crate::gsp_bringup::session_dma_cpu_ptr(gpu_id, userd_dma)
+    let (userd_cpu, userd_len) = dma_cpu_ptr_for_pt(gpu_id, userd_dma)
         .ok_or((step::DMA, status::INVALID_STATE, userd_dma))?;
     if ring_cpu.is_null()
         || ring_len < pt::CE_PT_RING_BYTES as usize
@@ -1038,6 +1315,7 @@ unsafe fn setup_inner(
     {
         let e = engine_mut(slot);
         e.tree_live = true;
+        e.tree_kept = false;
         e.tree_session = session;
     }
     let pd = SetPageDirectoryParams::for_uvm_vaspace(
@@ -1063,8 +1341,8 @@ unsafe fn setup_inner(
     }
     crate::rmapi_node::flush_gpu_tlb_aperture(gpu_id, root, false);
 
-    // 6. TSG + Fault Method Buffers (leave default normal interleave so PT updates are never
-    //    starved behind LOW-interleave background scrubbing)
+    // 6. TSG + Fault Method Buffers (normal interleave so PT updates are not starved behind
+    //    LOW-interleave background scrubbing)
     let Some(tsg_bytes) = scrub::encode_tsg_alloc(params, pt::H_PT_VASPACE, engine_type, is_615)
     else {
         return Err((step::TSG, status::INVALID_ARGUMENT, 0));
@@ -1135,6 +1413,7 @@ unsafe fn setup_inner(
     if st != NvStatus::OK {
         return Err((step::CHANNEL, st, u64::from(profile.channel_class)));
     }
+    engine_mut(slot).channel_created = true;
     scrub::encode_copy_alloc(params, engine_type);
     let st = rm_alloc(
         gpu_id,
@@ -1193,18 +1472,18 @@ unsafe fn setup_inner(
     RC_GPU[slot].store(gpu_id, Ordering::Release);
     RC_ARMED[slot].store(1, Ordering::Release);
 
-    // 8. Guard-banded DMA copy self-test on the temporary pool page:
-    //    Write known guard qwords into [0..64] and [448..512] over BAR1, flush BAR1, DMA-copy
-    //    384 unique PTE-shaped qwords (3,072 bytes) into [64..448] from the staging buffer,
-    //    then read back all 512 qwords over BAR1 verifying guards untouched + body bit-exact.
+    // 8. Two-batch DMA self-test (M4 + L2):
+    //    - All guard, sentinel, and body qwords have bit 0 (PTE VALID) CLEAR.
+    //    - Batch 1 (pushbuffer block 0): staging copy [64..320) + pipelined zero-page copy
+    //      [320..448), verifying guards [0..64) and [448..512) untouched + body + zeros exact.
+    //    - Batch 2 (pushbuffer block 1): rewrites the same staging offsets [0..512) (full 4 KiB)
+    //      with distinct values and copies all 512 qwords into test_fb, proving block-1 ping-pong,
+    //      full-page copy, and coherent sysmem visibility across reused staging lines.
+    //    - L2: on failure, do NOT touch test_io here; init_for_pool stops and confirms channel
+    //      first before deciding whether to zero+free or leak test_fb.
     if !run_selftest(slot, gpu_id, session, test_fb_phys, test_io) {
-        nv_rs_uvm_pt_io_zero(test_io);
-        nv_rs_uvm_pt_io_flush(test_io);
         return Err((step::SELFTEST, status::INVALID_DATA, test_fb_phys));
     }
-    // Re-zero the temporary page cleanly before returning it to the pool.
-    nv_rs_uvm_pt_io_zero(test_io);
-    nv_rs_uvm_pt_io_flush(test_io);
     Ok(())
 }
 
@@ -1216,21 +1495,27 @@ unsafe fn run_selftest(
     test_fb_phys: u64,
     test_io: *mut c_void,
 ) -> bool {
+    // L2: every qword has bit 0 (PTE VALID) clear (`((val & 1) == 0)`).
     const GUARD_LO: u64 = 0x5a5a_ce70_1111_0000;
     const GUARD_HI: u64 = 0xa5a5_ce70_2222_0000;
-    const BODY_BASE: u64 = 0xdead_beef_705c_0000;
+    const SENTINEL: u64 = 0x0bad_0bad_0bad_0ba0;
+    const BODY1_BASE: u64 = 0xdead_beef_705c_0000;
+    const BODY2_BASE: u64 = 0xcafe_babe_705c_0000;
     const FIRST_SLOT: usize = 64;
-    const BODY_SLOTS: usize = 384;
-    const END_SLOT: usize = FIRST_SLOT + BODY_SLOTS;
+    const STAGE_SLOTS: usize = 256;
+    const ZERO_START: usize = FIRST_SLOT + STAGE_SLOTS; // 320
+    const ZERO_SLOTS: usize = 128;
+    const END_SLOT: usize = ZERO_START + ZERO_SLOTS; // 448
 
+    // Batch 1 pre-fill over BAR1: guards + non-zero unwritten sentinel in both target ranges.
     let mut i = 0usize;
     while i < 512 {
         let g = if i < FIRST_SLOT {
-            GUARD_LO | (i as u64)
+            GUARD_LO | ((i as u64) << 1)
         } else if i >= END_SLOT {
-            GUARD_HI | (i as u64)
+            GUARD_HI | ((i as u64) << 1)
         } else {
-            0x0bad_0bad_0bad_0bad
+            SENTINEL
         };
         nv_rs_uvm_pt_io_write64(test_io, (i as u32) * 8, g);
         i += 1;
@@ -1240,33 +1525,68 @@ unsafe fn run_selftest(
     let e = engine_mut(slot);
     let stg = e.staging_cpu as *mut u64;
     let mut k = 0usize;
-    while k < BODY_SLOTS {
-        ptr::write_volatile(stg.add(k), BODY_BASE | (k as u64));
+    while k < STAGE_SLOTS {
+        ptr::write_volatile(stg.add(k), BODY1_BASE | ((k as u64) << 1));
         k += 1;
     }
-    let op = [CePhysCopyOp {
-        src_pa: e.staging_phys,
-        dst_pa: test_fb_phys + (FIRST_SLOT as u64) * 8,
-        bytes: (BODY_SLOTS as u32) * 8,
-    }];
-    if !submit_and_wait_slot(slot, gpu_id, session, &op, true) {
+    let ops1 = [
+        CePhysCopyOp {
+            src_pa: e.staging_phys,
+            dst_pa: test_fb_phys + (FIRST_SLOT as u64) * 8,
+            bytes: (STAGE_SLOTS as u32) * 8,
+        },
+        CePhysCopyOp {
+            src_pa: e.ring_phys + pt::CE_PT_ZERO_PAGE_OFFSET,
+            dst_pa: test_fb_phys + (ZERO_START as u64) * 8,
+            bytes: (ZERO_SLOTS as u32) * 8,
+        },
+    ];
+    if submit_and_wait_slot(slot, gpu_id, session, &ops1, true) != SubmitOutcome::Done {
         return false;
     }
-
     let mut j = 0usize;
     while j < 512 {
         let got = nv_rs_uvm_pt_io_read64(test_io, (j as u32) * 8);
         let want = if j < FIRST_SLOT {
-            GUARD_LO | (j as u64)
-        } else if j >= END_SLOT {
-            GUARD_HI | (j as u64)
+            GUARD_LO | ((j as u64) << 1)
+        } else if j < ZERO_START {
+            BODY1_BASE | (((j - FIRST_SLOT) as u64) << 1)
+        } else if j < END_SLOT {
+            0
         } else {
-            BODY_BASE | ((j - FIRST_SLOT) as u64)
+            GUARD_HI | ((j as u64) << 1)
         };
         if got != want {
             return false;
         }
         j += 1;
+    }
+
+    // Batch 2 (pushbuffer block 1): rewrite same staging offsets [0..512) (full 4 KiB page)
+    // and copy over the entire test page.
+    let e = engine_mut(slot);
+    let stg = e.staging_cpu as *mut u64;
+    let mut m = 0usize;
+    while m < 512 {
+        ptr::write_volatile(stg.add(m), BODY2_BASE | ((m as u64) << 1));
+        m += 1;
+    }
+    let ops2 = [CePhysCopyOp {
+        src_pa: e.staging_phys,
+        dst_pa: test_fb_phys,
+        bytes: 4096,
+    }];
+    if submit_and_wait_slot(slot, gpu_id, session, &ops2, true) != SubmitOutcome::Done {
+        return false;
+    }
+    let mut r = 0usize;
+    while r < 512 {
+        let got = nv_rs_uvm_pt_io_read64(test_io, (r as u32) * 8);
+        let want = BODY2_BASE | ((r as u64) << 1);
+        if got != want {
+            return false;
+        }
+        r += 1;
     }
     true
 }
@@ -1275,46 +1595,56 @@ unsafe fn run_selftest(
 /// synchronously for the trailing `FLUSH_ENABLE_TRUE | FLUSH_TYPE_SYS` CE semaphore release.
 ///
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock` ONLY (NEVER acquires `nv_rs_rmapi_lock`). Returns `true`
-/// when every copy is globally visible in VRAM; returns `false` on any failure (marking the
-/// engine `Failed` and incrementing `ce_pt_fallbacks` so the caller writes the batch via BAR1).
+/// Caller holds `nv_rs_uvm_lock` ONLY (NEVER acquires `nv_rs_rmapi_lock`). Returns
+/// [`SubmitOutcome::Done`] when every copy is globally visible in VRAM,
+/// [`SubmitOutcome::FallbackBar1`] ONLY when GSP-RM confirmed the channel stopped and freed
+/// (safe for BAR1 rewrite), or [`SubmitOutcome::UnconfirmedQuarantine`] when stop could not
+/// be confirmed (caller MUST quarantine all batch pages and fail the operation).
 #[inline(never)]
 pub(crate) unsafe fn submit_and_wait(
     gpu_id: u32,
     session: u64,
     ops: &[CePhysCopyOp],
-) -> bool {
+) -> SubmitOutcome {
     if ops.is_empty() || ops.len() > pt::CE_PT_MAX_BATCH_OPS {
-        return false;
+        return SubmitOutcome::FallbackBar1;
     }
     let Some(slot) = slot_of(gpu_id) else {
         note_external_fallback(gpu_id);
-        return false;
+        return SubmitOutcome::FallbackBar1;
     };
     let e = engine_mut(slot);
     if e.state != State::Ready || e.session != session {
         note_external_fallback(gpu_id);
-        return false;
+        return SubmitOutcome::FallbackBar1;
     }
     submit_and_wait_slot(slot, gpu_id, session, ops, false)
 }
 
 #[inline(never)]
-unsafe fn fail_runtime(slot: usize, gpu_id: u32, reason: u64, detail: u64, selftest: bool) {
-    CE_PT_READY_GPU[slot].store(0, Ordering::Release);
-    CE_PT_READY_SESSION[slot].store(0, Ordering::Release);
+unsafe fn record_failure_diag_and_log(
+    slot: usize,
+    gpu_id: u32,
+    reason: u64,
+    detail: u64,
+    selftest: bool,
+    confirmed: bool,
+) {
+    if selftest {
+        return;
+    }
     let e = engine_mut(slot);
-    e.state = State::Failed;
-    if !selftest {
-        e.fallbacks_total = e.fallbacks_total.wrapping_add(1);
-        let fb = STAT_CE_PT_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
-        nv_rs_gsp_diag(
-            DIAG_CE_PT_FALLBACK,
-            (u64::from(gpu_id) << 32) | reason,
-            detail,
-            e.ops_total,
-            fb,
-        );
+    e.fallbacks_total = e.fallbacks_total.wrapping_add(1);
+    let fb = STAT_CE_PT_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let tag_bits = if confirmed { 0 } else { 0x8000_0000u64 };
+    nv_rs_gsp_diag(
+        DIAG_CE_PT_FALLBACK,
+        (u64::from(gpu_id) << 32) | tag_bits | reason,
+        detail,
+        e.ops_total,
+        fb,
+    );
+    if confirmed {
         nv_rs_uvm_ce_pt_log(
             gpu_id,
             LOG_RUNTIME_FALLBACK,
@@ -1323,6 +1653,109 @@ unsafe fn fail_runtime(slot: usize, gpu_id: u32, reason: u64, detail: u64, selft
             e.bytes_total,
             fb,
         );
+    } else {
+        nv_rs_uvm_ce_pt_log(
+            gpu_id,
+            LOG_UNCONFIRMED_QUARANTINE,
+            reason,
+            detail,
+            e.ops_total,
+            fb,
+        );
+    }
+}
+
+/// Fail-closed recovery for a batch already published to GPFIFO / USERD `GP_PUT` (H1),
+/// modeled on `ce_scrub::fail_lane` under `nv_rs_uvm_lock -> GspRpcGuard`:
+/// 1. Disables readiness immediately.
+/// 2. Sends immediate `STOP_CHANNEL` when the session is owned, then re-reads the CE semaphore;
+///    if the semaphore reached `ticket`, the batch completed cleanly -> retires the channel and
+///    returns [`SubmitOutcome::Done`] (no BAR1 rewrite needed).
+/// 3. Otherwise frees the client via [`destroy_channel`]. Returns [`SubmitOutcome::FallbackBar1`]
+///    ONLY when GSP-RM confirmed both `STOP_CHANNEL` and `rm_free`; otherwise returns
+///    [`SubmitOutcome::UnconfirmedQuarantine`].
+#[inline(never)]
+unsafe fn stop_and_retire_after_publish(
+    slot: usize,
+    gpu_id: u32,
+    ticket: u32,
+    reason: u64,
+    detail: u64,
+    selftest: bool,
+) -> SubmitOutcome {
+    CE_PT_READY_GPU[slot].store(0, Ordering::Release);
+    CE_PT_READY_SESSION[slot].store(0, Ordering::Release);
+    let e = engine_mut(slot);
+    e.state = State::Failed;
+
+    let own = channel_owned_for_rpc(e, gpu_id);
+    let cl = e.h_client;
+    let sema_ptr = if e.ring_cpu.is_null() {
+        ptr::null()
+    } else {
+        ring_word(e, pt::CE_PT_CE_SEMA_OFFSET).cast_const()
+    };
+
+    let mut stop_ok = false;
+    if own && cl != 0 && e.channel_created {
+        let mut immediate = [1u8; 1];
+        let st = rm_control(
+            gpu_id,
+            cl,
+            pt::H_PT_CHANNEL,
+            scrub::CMD_STOP_CHANNEL,
+            &mut immediate,
+        );
+        stop_ok = st == NvStatus::OK;
+    }
+
+    // Re-read CE semaphore after STOP_CHANNEL: if hardware finished the batch right before/during
+    // stop, it is globally visible in VRAM and needs no BAR1 rewrite or quarantine.
+    let completed_late = !sema_ptr.is_null() && sema_reached(ptr::read_volatile(sema_ptr), ticket);
+    if completed_late {
+        nv_rs_ce_scrub_rmb();
+    }
+
+    let free_confirmed = destroy_channel(slot, gpu_id, true, stop_ok);
+    CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
+
+    if completed_late {
+        record_failure_diag_and_log(slot, gpu_id, reason, detail, selftest, true);
+        return SubmitOutcome::Done;
+    }
+
+    let confirmed = stop_ok && free_confirmed;
+    record_failure_diag_and_log(slot, gpu_id, reason, detail, selftest, confirmed);
+    if confirmed {
+        SubmitOutcome::FallbackBar1
+    } else {
+        SubmitOutcome::UnconfirmedQuarantine
+    }
+}
+
+#[inline(never)]
+unsafe fn fail_before_publish(
+    slot: usize,
+    gpu_id: u32,
+    reason: u64,
+    detail: u64,
+    selftest: bool,
+    is_shutdown: bool,
+) -> SubmitOutcome {
+    CE_PT_READY_GPU[slot].store(0, Ordering::Release);
+    CE_PT_READY_SESSION[slot].store(0, Ordering::Release);
+    engine_mut(slot).state = State::Failed;
+    let confirmed = destroy_channel(slot, gpu_id, false, true);
+    if is_shutdown {
+        // L1: never run BAR1 fallback on a GPU being shut down.
+        record_failure_diag_and_log(slot, gpu_id, reason, detail, selftest, false);
+        return SubmitOutcome::UnconfirmedQuarantine;
+    }
+    record_failure_diag_and_log(slot, gpu_id, reason, detail, selftest, confirmed);
+    if confirmed {
+        SubmitOutcome::FallbackBar1
+    } else {
+        SubmitOutcome::UnconfirmedQuarantine
     }
 }
 
@@ -1333,44 +1766,67 @@ unsafe fn submit_and_wait_slot(
     session: u64,
     ops: &[CePhysCopyOp],
     selftest: bool,
-) -> bool {
+) -> SubmitOutcome {
     if crate::gsp_bringup::is_gpu_shutdown(gpu_id) {
-        fail_runtime(slot, gpu_id, fallback_reason::SHUTDOWN, 0, selftest);
-        return false;
+        return fail_before_publish(slot, gpu_id, fallback_reason::SHUTDOWN, 0, selftest, true);
     }
     if RC_HIT[slot].load(Ordering::Acquire) != 0 {
         let xid = RC_XID[slot].load(Ordering::Acquire);
-        fail_runtime(slot, gpu_id, fallback_reason::RC_HIT, u64::from(xid), selftest);
-        return false;
+        return fail_before_publish(
+            slot,
+            gpu_id,
+            fallback_reason::RC_HIT,
+            u64::from(xid),
+            selftest,
+            false,
+        );
     }
     #[cfg(not(test))]
     if crate::gsp_bringup::live_session_generation(gpu_id) != Some(session) {
-        fail_runtime(slot, gpu_id, fallback_reason::SESSION_GONE, 0, selftest);
-        return false;
+        return fail_before_publish(
+            slot,
+            gpu_id,
+            fallback_reason::SESSION_GONE,
+            0,
+            selftest,
+            false,
+        );
     }
 
-    let t0 = ktime_ns();
+    let t_submit_start = ktime_ns();
     let e = engine_mut(slot);
     let gp_slot = e.gp_put;
     let ticket = e.next_ticket;
     let pb_buf = &mut *ptr::addr_of_mut!(CE_PT_PB_SCRATCH);
     let Some(words) = pt::encode_pt_copy_batch(&e.profile, ops, ticket, pb_buf) else {
-        fail_runtime(slot, gpu_id, fallback_reason::ENCODE_FAILED, ops.len() as u64, selftest);
-        return false;
+        return fail_before_publish(
+            slot,
+            gpu_id,
+            fallback_reason::ENCODE_FAILED,
+            ops.len() as u64,
+            selftest,
+            false,
+        );
     };
     let Some(gp_entry) = pt::ce_pt_gp_entry(gp_slot, words) else {
-        fail_runtime(slot, gpu_id, fallback_reason::ENCODE_FAILED, words as u64, selftest);
-        return false;
+        return fail_before_publish(
+            slot,
+            gpu_id,
+            fallback_reason::ENCODE_FAILED,
+            words as u64,
+            selftest,
+            false,
+        );
     };
 
-    // Write pushbuffer block into coherent sysmem ring (ping-pong slot 0/1)
+    // Write pushbuffer block into coherent sysmem ring (ping-pong slot 0/1).
     let pb_dst = ring_word(e, pt::pb_block_offset(gp_slot));
     let mut i = 0usize;
     while i < words {
         ptr::write_volatile(pb_dst.add(i), pb_buf[i]);
         i += 1;
     }
-    // Order staging PTE stores + pushbuffer writes before GPFIFO entry + GP_PUT
+    // Order staging PTE stores + pushbuffer writes before GPFIFO entry + GP_PUT.
     nv_rs_ce_scrub_wmb();
     ptr::write_volatile(ring_qword(e, pt::gpfifo_entry_offset(gp_slot)), gp_entry);
     nv_rs_ce_scrub_wmb();
@@ -1384,99 +1840,190 @@ unsafe fn submit_and_wait_slot(
     nv_rs_ce_scrub_wmb();
 
     CE_PT_IN_FLIGHT[slot].store(true, Ordering::Release);
-    let ring_res = ring_doorbell_for_engine(gpu_id, session, e, gp_slot, words);
+    let ring_res = ring_doorbell_for_engine(gpu_id, session, e, gp_slot, words, ticket);
     if let Err(refuse_code) = ring_res {
-        CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
-        fail_runtime(
+        // H1 item 4: restore USERD GP_PUT before stopping & retiring the channel.
+        ptr::write_volatile(gp_put_ptr, gp_slot);
+        if e.profile.readback_gp_put {
+            let _ = ptr::read_volatile(gp_put_ptr.cast_const());
+        }
+        nv_rs_ce_scrub_wmb();
+        return stop_and_retire_after_publish(
             slot,
             gpu_id,
+            ticket,
             fallback_reason::DOORBELL_REFUSED,
             u64::from(refuse_code),
             selftest,
         );
-        return false;
     }
 
-    // Advance gp_put and ticket only once doorbell succeeded
+    // Advance gp_put and ticket only once doorbell succeeded.
     e.gp_put = next_put;
     e.next_ticket = ticket.wrapping_add(1).max(1);
 
-    // Tight spin on coherent sysmem CE semaphore for the first 500 us, then 10 us sleep
-    // until completion or hard 250 ms timeout.
-    let sema_ptr = ring_word(e, pt::CE_PT_CE_SEMA_OFFSET).cast_const();
-    let timeout_ns = effective_timeout_ns();
-    let deadline = t0.saturating_add(timeout_ns);
-    let spin_until = t0.saturating_add(pt::CE_PT_SPIN_NS);
+    // L4: start the completion watchdog strictly AFTER the doorbell returns (excluding GspRpcGuard wait).
+    let t_wait_start = ktime_ns();
+    let stall_ns = effective_stall_ns(selftest);
+    let deadline_ns = t_wait_start.saturating_add(stall_ns);
+    let spin_until = t_wait_start.saturating_add(pt::CE_PT_SPIN_NS);
+    let ce_sema_ptr = ring_word(e, pt::CE_PT_CE_SEMA_OFFSET).cast_const();
+    let host_sema_ptr = ring_word(e, pt::CE_PT_HOST_SEMA_OFFSET).cast_const();
+    let gp_get_ptr = userd_word(e, scrub::USERD_GP_GET).cast_const();
+
+    let mut progress_ns = t_wait_start;
+    let mut last_ce = ptr::read_volatile(ce_sema_ptr);
+    let mut last_host = ptr::read_volatile(host_sema_ptr);
+    let mut last_gp_get = ptr::read_volatile(gp_get_ptr);
+    let mut shutdown_deadline: Option<u64> = None;
     let mut spins = 0u32;
-    let ok = loop {
-        let got = ptr::read_volatile(sema_ptr);
+
+    enum WaitExit {
+        Completed,
+        RcHit(u32),
+        TimedOut(u32, u32),
+        ShutdownExpired(u32),
+    }
+
+    let exit = loop {
+        #[cfg(test)]
+        test_hooks::on_poll(slot, gpu_id, e);
+
+        let got = ptr::read_volatile(ce_sema_ptr);
         if sema_reached(got, ticket) {
             nv_rs_ce_scrub_rmb();
-            break true;
+            #[cfg(test)]
+            test_hooks::record_order(test_hooks::OrderEvent::CeSemaObserved(ticket));
+            break WaitExit::Completed;
         }
+
+        // L1: on PCI .shutdown while a batch is in flight, KEEP CE_PT_IN_FLIGHT set and continue
+        // polling the CE semaphore up to CE_PT_SHUTDOWN_QUIESCE_NS (20 ms) before giving up.
+        if shutdown_deadline.is_none() && crate::gsp_bringup::is_gpu_shutdown(gpu_id) {
+            let now = ktime_ns();
+            shutdown_deadline = Some(now.saturating_add(effective_shutdown_quiesce_ns()));
+        }
+
+        if let Some(sd) = shutdown_deadline {
+            spins = spins.wrapping_add(1);
+            if cfg!(test) || (spins & 0x3f) == 0 {
+                let now = ktime_ns();
+                if now >= sd || spins >= 100_000 {
+                    if sema_reached(ptr::read_volatile(ce_sema_ptr), ticket) {
+                        nv_rs_ce_scrub_rmb();
+                        #[cfg(test)]
+                        test_hooks::record_order(test_hooks::OrderEvent::CeSemaObserved(ticket));
+                        break WaitExit::Completed;
+                    }
+                    break WaitExit::ShutdownExpired(got);
+                }
+                nv_rs_os_busy_us(1);
+            } else {
+                core::hint::spin_loop();
+            }
+            continue;
+        }
+
         if RC_HIT[slot].load(Ordering::Acquire) != 0 {
             let xid = RC_XID[slot].load(Ordering::Acquire);
-            CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
-            fail_runtime(slot, gpu_id, fallback_reason::RC_HIT, u64::from(xid), selftest);
-            return false;
+            break WaitExit::RcHit(xid);
         }
-        if crate::gsp_bringup::is_gpu_shutdown(gpu_id) {
-            CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
-            fail_runtime(slot, gpu_id, fallback_reason::SHUTDOWN, u64::from(got), selftest);
-            return false;
-        }
+
         spins = spins.wrapping_add(1);
-        if (spins & 0x3f) == 0 {
+        if cfg!(test) || (spins & 0x3f) == 0 {
             let now = ktime_ns();
-            if now >= deadline || spins >= 32_000_000 {
-                // One final read before declaring timeout
-                if sema_reached(ptr::read_volatile(sema_ptr), ticket) {
-                    nv_rs_ce_scrub_rmb();
-                    break true;
-                }
-                break false;
+            let host = ptr::read_volatile(host_sema_ptr);
+            let gp_get = ptr::read_volatile(gp_get_ptr);
+            if got != last_ce || host != last_host || gp_get != last_gp_get {
+                last_ce = got;
+                last_host = host;
+                last_gp_get = gp_get;
+                progress_ns = now;
             }
-            if now >= spin_until {
-                nv_rs_os_sleep_range_us(10, 25);
+            let hung = if selftest {
+                now >= deadline_ns
             } else {
-                nv_rs_os_busy_us(1);
+                pt::pt_wait_hung(now, deadline_ns, progress_ns, stall_ns)
+            };
+            if hung || spins >= 32_000_000 {
+                if sema_reached(ptr::read_volatile(ce_sema_ptr), ticket) {
+                    nv_rs_ce_scrub_rmb();
+                    #[cfg(test)]
+                    test_hooks::record_order(test_hooks::OrderEvent::CeSemaObserved(ticket));
+                    break WaitExit::Completed;
+                }
+                break WaitExit::TimedOut(got, host);
+            }
+            if !cfg!(test) {
+                if now >= spin_until {
+                    nv_rs_os_sleep_range_us(10, 25);
+                } else {
+                    nv_rs_os_busy_us(1);
+                }
             }
         } else {
             core::hint::spin_loop();
         }
     };
-    CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
 
-    if !ok {
-        let got = ptr::read_volatile(sema_ptr);
-        let host = ptr::read_volatile(ring_word(e, pt::CE_PT_HOST_SEMA_OFFSET).cast_const());
-        fail_runtime(
+    match exit {
+        WaitExit::Completed => {
+            CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
+            if shutdown_deadline.is_some() {
+                // Batch completed within the shutdown quiesce window: mark engine failed so no
+                // future batch starts, keep tree/DMA (shutdown), and report Done cleanly.
+                CE_PT_READY_GPU[slot].store(0, Ordering::Release);
+                CE_PT_READY_SESSION[slot].store(0, Ordering::Release);
+                e.state = State::Failed;
+                let _ = destroy_channel(slot, gpu_id, false, true);
+                return SubmitOutcome::Done;
+            }
+            if !selftest {
+                let elapsed = ktime_ns().saturating_sub(t_submit_start);
+                let mut bytes = 0u64;
+                let mut k = 0usize;
+                while k < ops.len() {
+                    bytes = bytes.wrapping_add(u64::from(ops[k].bytes));
+                    k += 1;
+                }
+                let ops_n = ops.len() as u64;
+                e.ops_total = e.ops_total.wrapping_add(ops_n);
+                e.bytes_total = e.bytes_total.wrapping_add(bytes);
+                e.ns_total = e.ns_total.wrapping_add(elapsed);
+                STAT_CE_PT_OPS.fetch_add(ops_n, Ordering::Relaxed);
+                STAT_CE_PT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                STAT_CE_PT_NS.fetch_add(elapsed, Ordering::Relaxed);
+            }
+            SubmitOutcome::Done
+        }
+        WaitExit::RcHit(xid) => stop_and_retire_after_publish(
             slot,
             gpu_id,
+            ticket,
+            fallback_reason::RC_HIT,
+            u64::from(xid),
+            selftest,
+        ),
+        WaitExit::TimedOut(got, host) => stop_and_retire_after_publish(
+            slot,
+            gpu_id,
+            ticket,
             fallback_reason::TIMEOUT,
             (u64::from(got) << 32) | u64::from(host),
             selftest,
-        );
-        return false;
-    }
-
-    if !selftest {
-        let elapsed = ktime_ns().saturating_sub(t0);
-        let mut bytes = 0u64;
-        let mut k = 0usize;
-        while k < ops.len() {
-            bytes = bytes.wrapping_add(u64::from(ops[k].bytes));
-            k += 1;
+        ),
+        WaitExit::ShutdownExpired(got) => {
+            CE_PT_IN_FLIGHT[slot].store(false, Ordering::Release);
+            fail_before_publish(
+                slot,
+                gpu_id,
+                fallback_reason::SHUTDOWN,
+                u64::from(got),
+                selftest,
+                true,
+            )
         }
-        let ops_n = ops.len() as u64;
-        e.ops_total = e.ops_total.wrapping_add(ops_n);
-        e.bytes_total = e.bytes_total.wrapping_add(bytes);
-        e.ns_total = e.ns_total.wrapping_add(elapsed);
-        STAT_CE_PT_OPS.fetch_add(ops_n, Ordering::Relaxed);
-        STAT_CE_PT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        STAT_CE_PT_NS.fetch_add(elapsed, Ordering::Relaxed);
     }
-    true
 }
 
 #[inline]
@@ -1486,17 +2033,18 @@ unsafe fn ring_doorbell_for_engine(
     e: &CePtEngine,
     gp_slot: u32,
     words: usize,
+    ticket: u32,
 ) -> Result<(), u32> {
     #[cfg(test)]
-    if let Some(res) = test_hooks::on_doorbell(gpu_id, e, gp_slot, words) {
+    if let Some(res) = test_hooks::on_doorbell(gpu_id, e, gp_slot, words, ticket) {
         return res;
     }
-    let _ = (gp_slot, words);
+    let _ = (gp_slot, words, ticket);
     crate::gsp_bringup::ring_usermode_doorbell_for_ce_pt(gpu_id, session, e.token)
 }
 
 #[inline]
-fn effective_timeout_ns() -> u64 {
+fn effective_stall_ns(selftest: bool) -> u64 {
     #[cfg(test)]
     {
         let ov = test_hooks::timeout_override_ns();
@@ -1504,38 +2052,57 @@ fn effective_timeout_ns() -> u64 {
             return ov;
         }
     }
-    pt::CE_PT_TIMEOUT_NS
+    if selftest {
+        pt::CE_PT_SELFTEST_TIMEOUT_NS
+    } else {
+        pt::CE_PT_RUNTIME_STALL_NS
+    }
+}
+
+#[inline]
+fn effective_shutdown_quiesce_ns() -> u64 {
+    #[cfg(test)]
+    {
+        let ov = test_hooks::shutdown_quiesce_override_ns();
+        if ov != 0 {
+            return ov;
+        }
+    }
+    pt::CE_PT_SHUTDOWN_QUIESCE_NS
 }
 
 /// Tears down the CE PT channel for `(gpu_id, session)` and emits telemetry summary.
 /// Called from `uvm_node::pt_pool_retire` BEFORE unmapping or freeing the VRAM PT pool.
+/// Returns `true` when stop and free were confirmed (or no channel was active), `false` when
+/// unconfirmed (page tree, DMA, and RC mailbox kept intact).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
 #[inline(never)]
-pub(crate) unsafe fn teardown_for_pool(gpu_id: u32, session: u64) {
+pub(crate) unsafe fn teardown_for_pool(gpu_id: u32, session: u64) -> bool {
     if gpu_id == 0 {
-        return;
+        return true;
     }
     let Some(slot) = slot_of(gpu_id) else {
-        return;
+        return true;
     };
     let e = engine_mut(slot);
     if session != 0 && e.session != session && e.session != 0 {
-        return;
+        return true;
     }
     let ops = e.ops_total;
     let bytes = e.bytes_total;
     let ns = e.ns_total;
     let fb = e.fallbacks_total;
     let had_activity = e.state == State::Ready || ops != 0 || fb != 0 || e.h_client != 0;
-    destroy_channel(slot, gpu_id);
+    let confirmed = destroy_channel(slot, gpu_id, false, true);
     e.state = State::Idle;
     e.session = 0;
     if had_activity {
         nv_rs_gsp_diag(DIAG_CE_PT_TEARDOWN, ops, bytes, ns, fb);
         nv_rs_uvm_ce_pt_log(gpu_id, LOG_TEARDOWN, ops, bytes, ns, fb);
     }
+    confirmed
 }
 
 #[cfg(test)]
@@ -1545,24 +2112,179 @@ pub(crate) fn test_pt_ce_write_param() -> bool {
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
+    extern crate std;
     use super::*;
     use nv_rs_core::uvm::pushbuffer::{
         method_inc, CE_LAUNCH_DMA, CE_LINE_LENGTH_IN, CE_OFFSET_IN_UPPER, CE_SET_SEMAPHORE_A,
         CE_SET_SRC_PHYS_MODE, HOST_SEMAPHORE_A, HOST_SEM_ADDR_LO, HOST_SET_OBJECT, SUBCH_RM,
     };
+    use std::sync::Mutex;
+    use std::vec::Vec;
 
     pub(crate) static PARAM_ENABLED: AtomicBool = AtomicBool::new(false);
     static TIMEOUT_NS: AtomicU64 = AtomicU64::new(0);
-    static SIM_MODE: AtomicU32 = AtomicU32::new(0); // 0=off, 1=exec, 2=doorbell_refuse, 3=timeout, 4=rc
+    static SHUTDOWN_QUIESCE_NS: AtomicU64 = AtomicU64::new(0);
+    /// 0=off (call real ring_usermode_doorbell_for_ce_pt), 1=stepped exec, 2=doorbell_refuse,
+    /// 3=hang/timeout (queues batch without completing on polls), 4=RC on poll 2.
+    static SIM_MODE: AtomicU32 = AtomicU32::new(0);
+    /// When true, `rm_control`/`rm_free` in runtime failure/teardown use synthetic test hooks
+    /// instead of `forward_escape`. False for real `init_for_pool` / `forward_escape` tests (M4).
+    static SIM_RPC_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SIM_SESSION_UNOWNED: AtomicBool = AtomicBool::new(false);
+    static SIM_STOP_OK: AtomicBool = AtomicBool::new(true);
+    static SIM_FREE_OK: AtomicBool = AtomicBool::new(true);
+    static SIM_LATE_COMPLETE_ON_STOP: AtomicBool = AtomicBool::new(false);
+    static SIM_SHUTDOWN_ON_POLL: AtomicU32 = AtomicU32::new(0);
+    static SIM_SHUTDOWN_COMPLETE_POLL: AtomicU32 = AtomicU32::new(0);
+    static SIM_RC_ON_POLL: AtomicU32 = AtomicU32::new(0);
+    static SIM_PROGRESS_POLLS: AtomicU32 = AtomicU32::new(0);
+    /// M4 self-test fault injection: 0=none, 1=clobber lo guard, 2=short copy, 3=skip copy.
+    static SIM_SELFTEST_FAULT: AtomicU32 = AtomicU32::new(0);
+
     static SIM_DOORBELLS: AtomicU64 = AtomicU64::new(0);
     static SIM_COPIES: AtomicU64 = AtomicU64::new(0);
+    static SIM_STOP_CALLS: AtomicU64 = AtomicU64::new(0);
+    static SIM_FREE_CALLS: AtomicU64 = AtomicU64::new(0);
     static SIM_FB_BASE: AtomicU64 = AtomicU64::new(0);
     static SIM_FB_HOST: AtomicU64 = AtomicU64::new(0);
     static SIM_FB_SIZE: AtomicU64 = AtomicU64::new(0);
-    static SIM_LAST_PROFILE_5C: AtomicBool = AtomicBool::new(false);
+
+    /// Unified ordering trace for M2 / M5 tests (only populated when enabled).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum OrderEvent {
+        Bar1Write(u64),
+        PtPoolSync,
+        Doorbell(u32),
+        HostSema(u32),
+        CopyDone(u32),
+        CeSema(u32),
+        CeSemaObserved(u32),
+        Pde0Write(u64),
+        FlushTlb(u32, u64),
+    }
+
+    static ORDER_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+    static ORDER_TRACE: Mutex<Vec<OrderEvent>> = Mutex::new(Vec::new());
+
+    pub(crate) fn start_order_trace() {
+        ORDER_TRACE.lock().unwrap().clear();
+        ORDER_TRACE_ENABLED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stop_order_trace() -> Vec<OrderEvent> {
+        ORDER_TRACE_ENABLED.store(false, Ordering::SeqCst);
+        core::mem::take(&mut *ORDER_TRACE.lock().unwrap())
+    }
+
+    pub(crate) fn record_order(ev: OrderEvent) {
+        if ORDER_TRACE_ENABLED.load(Ordering::Relaxed) {
+            if let Ok(mut v) = ORDER_TRACE.lock() {
+                v.push(ev);
+            }
+        }
+    }
+
+    struct PendingCopy {
+        src_pa: u64,
+        dst_pa: u64,
+        len: usize,
+        snapshot: Vec<u8>,
+    }
+
+    struct PendingBatch {
+        ring_cpu: usize,
+        userd_cpu: usize,
+        gp_slot: u32,
+        ce_ticket: u32,
+        host_ticket: u32,
+        ops: Vec<PendingCopy>,
+        polls: u32,
+        host_released: bool,
+        executed: bool,
+    }
+
+    static PENDING_BATCH: Mutex<Option<PendingBatch>> = Mutex::new(None);
+
+    /// Mock DMA allocator for driving real `init_for_pool` / `setup_inner` in host tests (M4).
+    static MOCK_DMA_ENABLED: AtomicBool = AtomicBool::new(false);
+    static MOCK_DMA_NEXT_HANDLE: AtomicU64 = AtomicU64::new(0x100);
+    static MOCK_DMA_ALLOCS: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn enable_mock_dma(fb_base: u64, fb_host: usize, fb_size: u64) {
+        SIM_FB_BASE.store(fb_base, Ordering::SeqCst);
+        SIM_FB_HOST.store(fb_host as u64, Ordering::SeqCst);
+        SIM_FB_SIZE.store(fb_size, Ordering::SeqCst);
+        MOCK_DMA_ALLOCS.lock().unwrap().clear();
+        MOCK_DMA_NEXT_HANDLE.store(0x100, Ordering::SeqCst);
+        MOCK_DMA_ENABLED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn disable_and_free_mock_dma() -> usize {
+        MOCK_DMA_ENABLED.store(false, Ordering::SeqCst);
+        let leaked = core::mem::take(&mut *MOCK_DMA_ALLOCS.lock().unwrap());
+        let remaining = leaked.len();
+        for (_h, ptr_u, size) in leaked {
+            let layout = std::alloc::Layout::from_size_align(size, 4096).unwrap();
+            unsafe { std::alloc::dealloc(ptr_u as *mut u8, layout) };
+        }
+        remaining
+    }
+
+    pub(super) unsafe fn alloc_mock_dma(size: usize) -> Option<(u64, u64)> {
+        if !MOCK_DMA_ENABLED.load(Ordering::SeqCst) {
+            return None;
+        }
+        let aligned = (size + 0xfff) & !0xfff;
+        let layout = std::alloc::Layout::from_size_align(aligned, 4096).unwrap();
+        let ptr = std::alloc::alloc_zeroed(layout);
+        assert!(!ptr.is_null());
+        let handle = MOCK_DMA_NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
+        MOCK_DMA_ALLOCS.lock().unwrap().push((handle, ptr as usize, aligned));
+        Some((handle, ptr as u64))
+    }
+
+    pub(super) unsafe fn mock_dma_cpu_ptr(handle: u64) -> Option<(*mut u8, usize)> {
+        if !MOCK_DMA_ENABLED.load(Ordering::SeqCst) {
+            return None;
+        }
+        let v = MOCK_DMA_ALLOCS.lock().unwrap();
+        v.iter()
+            .find(|(h, _, _)| *h == handle)
+            .map(|(_, p, sz)| (*p as *mut u8, *sz))
+    }
+
+    pub(super) unsafe fn free_mock_dma(handle: u64) -> bool {
+        if !MOCK_DMA_ENABLED.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut v = MOCK_DMA_ALLOCS.lock().unwrap();
+        if let Some(pos) = v.iter().position(|(h, _, _)| *h == handle) {
+            let (_h, ptr_u, size) = v.remove(pos);
+            let layout = std::alloc::Layout::from_size_align(size, 4096).unwrap();
+            std::alloc::dealloc(ptr_u as *mut u8, layout);
+            return true;
+        }
+        true
+    }
+
+    pub(crate) fn mock_dma_live_count() -> usize {
+        MOCK_DMA_ALLOCS.lock().unwrap().len()
+    }
 
     pub(crate) fn timeout_override_ns() -> u64 {
         TIMEOUT_NS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn shutdown_quiesce_override_ns() -> u64 {
+        SHUTDOWN_QUIESCE_NS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn sim_rpc_active() -> bool {
+        SIM_RPC_ACTIVE.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn sim_session_unowned() -> bool {
+        SIM_SESSION_UNOWNED.load(Ordering::SeqCst)
     }
 
     pub(crate) fn doorbell_count() -> u64 {
@@ -1573,6 +2295,14 @@ pub(crate) mod test_hooks {
         SIM_COPIES.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn stop_calls() -> u64 {
+        SIM_STOP_CALLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn free_calls() -> u64 {
+        SIM_FREE_CALLS.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn reset_stats() {
         STAT_CE_PT_OPS.store(0, Ordering::SeqCst);
         STAT_CE_PT_BYTES.store(0, Ordering::SeqCst);
@@ -1580,6 +2310,8 @@ pub(crate) mod test_hooks {
         STAT_CE_PT_FALLBACKS.store(0, Ordering::SeqCst);
         SIM_DOORBELLS.store(0, Ordering::SeqCst);
         SIM_COPIES.store(0, Ordering::SeqCst);
+        SIM_STOP_CALLS.store(0, Ordering::SeqCst);
+        SIM_FREE_CALLS.store(0, Ordering::SeqCst);
     }
 
     pub(crate) fn set_sim_mode(mode: u32) {
@@ -1588,6 +2320,214 @@ pub(crate) mod test_hooks {
 
     pub(crate) fn set_timeout_ns(ns: u64) {
         TIMEOUT_NS.store(ns, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_shutdown_quiesce_ns(ns: u64) {
+        SHUTDOWN_QUIESCE_NS.store(ns, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_sim_stop_free_ok(stop_ok: bool, free_ok: bool) {
+        SIM_STOP_OK.store(stop_ok, Ordering::SeqCst);
+        SIM_FREE_OK.store(free_ok, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_sim_late_complete_on_stop(enable: bool) {
+        SIM_LATE_COMPLETE_ON_STOP.store(enable, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_sim_shutdown_on_poll(shutdown_poll: u32, complete_poll: u32) {
+        SIM_SHUTDOWN_ON_POLL.store(shutdown_poll, Ordering::SeqCst);
+        SIM_SHUTDOWN_COMPLETE_POLL.store(complete_poll, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_sim_progress_polls(polls: u32) {
+        SIM_PROGRESS_POLLS.store(polls, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_sim_selftest_fault(fault: u32) {
+        SIM_SELFTEST_FAULT.store(fault, Ordering::SeqCst);
+    }
+
+    pub(crate) fn slot_exists(gpu_id: u32) -> bool {
+        unsafe { slot_of(gpu_id).is_some() }
+    }
+
+    pub(crate) fn engine_ce(gpu_id: u32) -> Option<(u32, u32)> {
+        unsafe {
+            let slot = slot_of(gpu_id)?;
+            let e = engine_mut(slot);
+            Some((e.ce, e.pce_mask))
+        }
+    }
+
+    pub(crate) fn tree_kept(gpu_id: u32) -> bool {
+        unsafe { slot_of(gpu_id).is_some_and(|s| engine_mut(s).tree_kept) }
+    }
+
+    pub(crate) fn tree_live(gpu_id: u32) -> bool {
+        unsafe { slot_of(gpu_id).is_some_and(|s| engine_mut(s).tree_live) }
+    }
+
+    pub(crate) fn rc_armed(gpu_id: u32) -> bool {
+        unsafe {
+            slot_of(gpu_id).is_some_and(|s| RC_ARMED[s].load(Ordering::SeqCst) != 0)
+        }
+    }
+
+    pub(crate) fn clear_all_for_test(gpu_id: u32) {
+        for s in CE_PT_UNSTOPPED_GPU.iter() {
+            if gpu_id == 0 || s.load(Ordering::SeqCst) == gpu_id {
+                s.store(0, Ordering::SeqCst);
+            }
+        }
+        unsafe {
+            let mut i = 0usize;
+            while i < MAX_CE_PT_GPUS {
+                let e = engine_mut(i);
+                if gpu_id == 0 || e.gpu_id == gpu_id {
+                    CE_PT_READY_GPU[i].store(0, Ordering::SeqCst);
+                    CE_PT_READY_SESSION[i].store(0, Ordering::SeqCst);
+                    CE_PT_IN_FLIGHT[i].store(false, Ordering::SeqCst);
+                    disarm_rc_slot(i);
+                    if e.tree_live {
+                        crate::uvm_node::destroy_ce_pt_page_tree(i);
+                        e.tree_live = false;
+                        e.tree_kept = false;
+                        e.tree_session = 0;
+                    }
+                    e.clear_channel();
+                    e.client_unconfirmed = false;
+                    e.gpu_id = 0;
+                    e.session = 0;
+                    e.state = State::Idle;
+                }
+                i += 1;
+            }
+        }
+        *PENDING_BATCH.lock().unwrap() = None;
+        SIM_MODE.store(0, Ordering::SeqCst);
+        SIM_RPC_ACTIVE.store(false, Ordering::SeqCst);
+        SIM_SESSION_UNOWNED.store(false, Ordering::SeqCst);
+        SIM_STOP_OK.store(true, Ordering::SeqCst);
+        SIM_FREE_OK.store(true, Ordering::SeqCst);
+        SIM_LATE_COMPLETE_ON_STOP.store(false, Ordering::SeqCst);
+        SIM_SHUTDOWN_ON_POLL.store(0, Ordering::SeqCst);
+        SIM_SHUTDOWN_COMPLETE_POLL.store(0, Ordering::SeqCst);
+        SIM_RC_ON_POLL.store(0, Ordering::SeqCst);
+        SIM_PROGRESS_POLLS.store(0, Ordering::SeqCst);
+        SIM_SELFTEST_FAULT.store(0, Ordering::SeqCst);
+        TIMEOUT_NS.store(0, Ordering::SeqCst);
+        SHUTDOWN_QUIESCE_NS.store(0, Ordering::SeqCst);
+        ORDER_TRACE_ENABLED.store(false, Ordering::SeqCst);
+        ORDER_TRACE.lock().unwrap().clear();
+    }
+
+    unsafe fn execute_pending(b: &mut PendingBatch, check_snapshot: bool) {
+        if b.executed {
+            return;
+        }
+        let fb_base = SIM_FB_BASE.load(Ordering::SeqCst);
+        let fb_host = SIM_FB_HOST.load(Ordering::SeqCst) as *mut u8;
+        let fb_size = SIM_FB_SIZE.load(Ordering::SeqCst);
+        let fault = SIM_SELFTEST_FAULT.load(Ordering::SeqCst);
+
+        for op in &b.ops {
+            if check_snapshot {
+                let cur = core::slice::from_raw_parts(op.src_pa as *const u8, op.len);
+                assert_eq!(
+                    cur,
+                    &op.snapshot[..],
+                    "M2 violation: staging bytes mutated before CE DMA completed"
+                );
+            }
+            assert!(op.dst_pa >= fb_base && op.dst_pa + (op.len as u64) <= fb_base + fb_size);
+            let dst_off = (op.dst_pa - fb_base) as usize;
+            if fault == 3 {
+                // Skip body copy (body stays unwritten sentinel)
+                continue;
+            }
+            let copy_len = if fault == 2 && op.len > 8 {
+                op.len - 8
+            } else {
+                op.len
+            };
+            ptr::copy_nonoverlapping(op.src_pa as *const u8, fb_host.add(dst_off), copy_len);
+            if fault == 1 && (dst_off & 0xfff) >= 8 {
+                // Clobber lower guard qword (slot 0) of the target 4 KiB page
+                let page_off = dst_off & !0xfff;
+                ptr::write_volatile(fb_host.add(page_off) as *mut u64, 0x1111_2222_3333_4444);
+            }
+            SIM_COPIES.fetch_add(1, Ordering::SeqCst);
+        }
+        b.executed = true;
+        record_order(OrderEvent::CopyDone(b.ce_ticket));
+        if b.ring_cpu != 0 {
+            let ring_ptr = b.ring_cpu as *mut u8;
+            let ce_ptr = ring_ptr.add(pt::CE_PT_CE_SEMA_OFFSET as usize).cast::<u32>();
+            ptr::write_volatile(ce_ptr, b.ce_ticket);
+            record_order(OrderEvent::CeSema(b.ce_ticket));
+        }
+        if b.userd_cpu != 0 {
+            let userd_ptr = b.userd_cpu as *mut u8;
+            let gp_get_ptr = userd_ptr.add(scrub::USERD_GP_GET as usize).cast::<u32>();
+            ptr::write_volatile(gp_get_ptr, (b.gp_slot + 1) % pt::CE_PT_GPFIFO_ENTRIES);
+        }
+    }
+
+    /// Replays a queued pending batch (for H1 late-completion regression tests).
+    pub(crate) unsafe fn replay_pending_batch_now() -> bool {
+        let mut guard = PENDING_BATCH.lock().unwrap();
+        let Some(ref mut b) = *guard else {
+            return false;
+        };
+        if b.executed {
+            return false;
+        }
+        execute_pending(b, false);
+        true
+    }
+
+    pub(super) unsafe fn on_sim_rm_control(
+        _gpu_id: u32,
+        _h_client: u32,
+        _h_object: u32,
+        cmd: u32,
+        _params: &mut [u8],
+    ) -> Option<NvStatus> {
+        if !SIM_RPC_ACTIVE.load(Ordering::SeqCst) {
+            return None;
+        }
+        if cmd == scrub::CMD_STOP_CHANNEL {
+            SIM_STOP_CALLS.fetch_add(1, Ordering::SeqCst);
+            if SIM_LATE_COMPLETE_ON_STOP.load(Ordering::SeqCst) {
+                let mut guard = PENDING_BATCH.lock().unwrap();
+                if let Some(ref mut b) = *guard {
+                    execute_pending(b, false);
+                }
+            }
+            if SIM_STOP_OK.load(Ordering::SeqCst) {
+                return Some(NvStatus::OK);
+            }
+            return Some(status::INVALID_STATE);
+        }
+        Some(NvStatus::OK)
+    }
+
+    pub(super) unsafe fn on_sim_rm_free(
+        _gpu_id: u32,
+        _h_client: u32,
+        _h_parent: u32,
+        _h_object: u32,
+    ) -> Option<NvStatus> {
+        if !SIM_RPC_ACTIVE.load(Ordering::SeqCst) {
+            return None;
+        }
+        SIM_FREE_CALLS.fetch_add(1, Ordering::SeqCst);
+        if SIM_FREE_OK.load(Ordering::SeqCst) {
+            Some(NvStatus::OK)
+        } else {
+            Some(status::INVALID_STATE)
+        }
     }
 
     /// Installs a simulated live CE PT engine backed by host memory standing in for coherent
@@ -1611,11 +2551,22 @@ pub(crate) mod test_hooks {
         ) -> Self {
             PARAM_ENABLED.store(true, Ordering::SeqCst);
             SIM_MODE.store(1, Ordering::SeqCst);
+            SIM_RPC_ACTIVE.store(true, Ordering::SeqCst);
+            SIM_SESSION_UNOWNED.store(false, Ordering::SeqCst);
+            SIM_STOP_OK.store(true, Ordering::SeqCst);
+            SIM_FREE_OK.store(true, Ordering::SeqCst);
+            SIM_LATE_COMPLETE_ON_STOP.store(false, Ordering::SeqCst);
+            SIM_SHUTDOWN_ON_POLL.store(0, Ordering::SeqCst);
+            SIM_SHUTDOWN_COMPLETE_POLL.store(0, Ordering::SeqCst);
+            SIM_RC_ON_POLL.store(0, Ordering::SeqCst);
+            SIM_PROGRESS_POLLS.store(0, Ordering::SeqCst);
+            SIM_SELFTEST_FAULT.store(0, Ordering::SeqCst);
             TIMEOUT_NS.store(5_000_000, Ordering::SeqCst);
+            SHUTDOWN_QUIESCE_NS.store(20_000, Ordering::SeqCst);
             SIM_FB_BASE.store(fb_base, Ordering::SeqCst);
             SIM_FB_HOST.store(fb_host as u64, Ordering::SeqCst);
             SIM_FB_SIZE.store(fb_size, Ordering::SeqCst);
-            SIM_LAST_PROFILE_5C.store(profile.use_host_sem_5c, Ordering::SeqCst);
+            *PENDING_BATCH.lock().unwrap() = None;
             reset_stats();
 
             let ring_layout =
@@ -1632,10 +2583,13 @@ pub(crate) mod test_hooks {
             unsafe {
                 let e = engine_mut(slot);
                 e.clear_channel();
+                e.client_unconfirmed = false;
                 e.gpu_id = gpu_id;
                 e.session = session;
                 e.state = State::Ready;
                 e.profile = profile;
+                e.h_client = pt::ce_pt_client_handle(slot as u32, 0);
+                e.channel_created = true;
                 e.ce = if profile.use_blackwell_ce_caps { 5 } else { 2 };
                 e.engine_type = pt::pt_copy_engine_type(e.ce);
                 e.chid = 7;
@@ -1647,7 +2601,6 @@ pub(crate) mod test_hooks {
                     } else {
                         0
                     };
-                // Use host virtual pointers as simulated physical DMA addresses (well below 2^49)
                 e.ring_cpu = ring;
                 e.ring_phys = ring as u64;
                 e.staging_cpu = staging;
@@ -1681,18 +2634,27 @@ pub(crate) mod test_hooks {
                 userd,
             }
         }
+
+        pub(crate) fn userd_gp_put(&self) -> u32 {
+            unsafe {
+                ptr::read_volatile(
+                    self.userd.add(scrub::USERD_GP_PUT as usize).cast::<u32>() as *const u32
+                )
+            }
+        }
     }
 
     impl Drop for FakeCePtGuard {
         fn drop(&mut self) {
+            unsafe { crate::uvm_node::reset_ce_pt_batch_for_test() };
             CE_PT_READY_GPU[self.slot].store(0, Ordering::SeqCst);
             CE_PT_READY_SESSION[self.slot].store(0, Ordering::SeqCst);
-            RC_ARMED[self.slot].store(0, Ordering::SeqCst);
-            RC_GPU[self.slot].store(0, Ordering::SeqCst);
-            RC_HIT[self.slot].store(0, Ordering::SeqCst);
+            CE_PT_IN_FLIGHT[self.slot].store(false, Ordering::SeqCst);
+            unsafe { disarm_rc_slot(self.slot) };
             unsafe {
                 let e = engine_mut(self.slot);
                 e.clear_channel();
+                e.client_unconfirmed = false;
                 e.gpu_id = 0;
                 e.session = 0;
                 e.state = State::Idle;
@@ -1706,42 +2668,43 @@ pub(crate) mod test_hooks {
                 std::alloc::dealloc(self.staging, stg_layout);
                 std::alloc::dealloc(self.userd, userd_layout);
             }
+            *PENDING_BATCH.lock().unwrap() = None;
             SIM_MODE.store(0, Ordering::SeqCst);
+            SIM_RPC_ACTIVE.store(false, Ordering::SeqCst);
+            SIM_SESSION_UNOWNED.store(false, Ordering::SeqCst);
+            SIM_STOP_OK.store(true, Ordering::SeqCst);
+            SIM_FREE_OK.store(true, Ordering::SeqCst);
+            SIM_LATE_COMPLETE_ON_STOP.store(false, Ordering::SeqCst);
+            SIM_SHUTDOWN_ON_POLL.store(0, Ordering::SeqCst);
+            SIM_SHUTDOWN_COMPLETE_POLL.store(0, Ordering::SeqCst);
+            SIM_RC_ON_POLL.store(0, Ordering::SeqCst);
+            SIM_PROGRESS_POLLS.store(0, Ordering::SeqCst);
+            SIM_SELFTEST_FAULT.store(0, Ordering::SeqCst);
             TIMEOUT_NS.store(0, Ordering::SeqCst);
+            SHUTDOWN_QUIESCE_NS.store(0, Ordering::SeqCst);
             PARAM_ENABLED.store(false, Ordering::SeqCst);
+            ORDER_TRACE_ENABLED.store(false, Ordering::SeqCst);
+            ORDER_TRACE.lock().unwrap().clear();
             let _ = self.gpu_id;
         }
     }
 
-    /// Simulated GPU hardware CE execution: parses the exact pushbuffer words written into
-    /// the ring at `gp_slot`, verifies header/methods/flags, performs every physical
-    /// `SRC_SYSMEM -> DST_LOCAL_FB` copy into `FakePool`'s host VRAM buffer, and releases
-    /// both the CE semaphore and host semaphore!
+    /// M2 + M3: counts EVERY doorbell regardless of `SIM_MODE`; in sim mode, parses pushbuffer
+    /// and snapshots staging bytes WITHOUT executing copies or releasing semaphores yet.
     pub(super) unsafe fn on_doorbell(
-        gpu_id: u32,
+        _gpu_id: u32,
         e: &CePtEngine,
         gp_slot: u32,
         words: usize,
+        ticket: u32,
     ) -> Option<Result<(), u32>> {
+        SIM_DOORBELLS.fetch_add(1, Ordering::SeqCst);
         let mode = SIM_MODE.load(Ordering::SeqCst);
         if mode == 0 {
             return None;
         }
-        SIM_DOORBELLS.fetch_add(1, Ordering::SeqCst);
-        if mode == 2 {
-            return Some(Err(pt::doorbell_refuse::BAD_TIME0));
-        }
-        if mode == 3 {
-            // Simulate hardware hang: doorbell succeeds, semaphore never advances.
-            return Some(Ok(()));
-        }
-        if mode == 4 {
-            // Simulate RC arriving during DMA wait
-            let _ = note_rc(gpu_id, e.chid, e.engine_type, 31);
-            return Some(Ok(()));
-        }
+        record_order(OrderEvent::Doorbell(ticket));
 
-        // Parse pushbuffer words and execute exact hardware DMA copies
         let pb = ring_word(e, pt::pb_block_offset(gp_slot));
         let mut idx = 0usize;
         assert_eq!(ptr::read_volatile(pb.add(idx)), method_inc(SUBCH_RM, HOST_SET_OBJECT, 1));
@@ -1752,9 +2715,9 @@ pub(crate) mod test_hooks {
         assert_eq!(ptr::read_volatile(pb.add(idx + 2)), 0); // LOCAL_FB
         idx += 3;
 
-        let fb_base = SIM_FB_BASE.load(Ordering::SeqCst);
-        let fb_host = SIM_FB_HOST.load(Ordering::SeqCst) as *mut u8;
-        let fb_size = SIM_FB_SIZE.load(Ordering::SeqCst);
+        let mut ops = Vec::new();
+        let mut ce_ticket = 0u32;
+        let mut host_ticket = 0u32;
 
         while idx < words {
             let hdr = ptr::read_volatile(pb.add(idx));
@@ -1770,36 +2733,114 @@ pub(crate) mod test_hooks {
                 assert_eq!(ptr::read_volatile(pb.add(idx)), method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1));
                 let _launch = ptr::read_volatile(pb.add(idx + 1));
                 idx += 2;
-
                 let src_pa = (src_hi << 32) | src_lo;
                 let dst_pa = (dst_hi << 32) | dst_lo;
-                assert!(dst_pa >= fb_base && dst_pa + (len as u64) <= fb_base + fb_size);
-                let dst_off = (dst_pa - fb_base) as usize;
-                ptr::copy_nonoverlapping(src_pa as *const u8, fb_host.add(dst_off), len);
-                SIM_COPIES.fetch_add(1, Ordering::SeqCst);
+                let snapshot = core::slice::from_raw_parts(src_pa as *const u8, len).to_vec();
+                ops.push(PendingCopy {
+                    src_pa,
+                    dst_pa,
+                    len,
+                    snapshot,
+                });
             } else if hdr == method_inc(SUBCH_RM, CE_SET_SEMAPHORE_A, 3) {
-                let payload = ptr::read_volatile(pb.add(idx + 3));
+                ce_ticket = ptr::read_volatile(pb.add(idx + 3));
                 idx += 4;
                 assert_eq!(ptr::read_volatile(pb.add(idx)), method_inc(SUBCH_RM, CE_LAUNCH_DMA, 1));
                 let launch = ptr::read_volatile(pb.add(idx + 1));
                 assert_eq!(launch & 0x0f, 0x0c); // TRANSFER_NONE | FLUSH_ENABLE | SEMA_ONE_WORD
                 idx += 2;
-                ptr::write_volatile(ring_word(e, pt::CE_PT_CE_SEMA_OFFSET), payload);
             } else if hdr == method_inc(SUBCH_RM, HOST_SEM_ADDR_LO, 5) {
                 assert!(e.profile.use_host_sem_5c);
-                let payload = ptr::read_volatile(pb.add(idx + 3));
+                host_ticket = ptr::read_volatile(pb.add(idx + 3));
                 idx += 6;
-                ptr::write_volatile(ring_word(e, pt::CE_PT_HOST_SEMA_OFFSET), payload);
             } else if hdr == method_inc(SUBCH_RM, HOST_SEMAPHORE_A, 4) {
                 assert!(!e.profile.use_host_sem_5c);
-                let payload = ptr::read_volatile(pb.add(idx + 3));
+                host_ticket = ptr::read_volatile(pb.add(idx + 3));
                 idx += 5;
-                ptr::write_volatile(ring_word(e, pt::CE_PT_HOST_SEMA_OFFSET), payload);
             } else {
                 panic!("unexpected CE PT pushbuffer word 0x{:08x} at {}", hdr, idx);
             }
         }
         assert_eq!(idx, words);
+
+        *PENDING_BATCH.lock().unwrap() = Some(PendingBatch {
+            ring_cpu: e.ring_cpu as usize,
+            userd_cpu: e.userd_cpu as usize,
+            gp_slot,
+            ce_ticket,
+            host_ticket,
+            ops,
+            polls: 0,
+            host_released: false,
+            executed: false,
+        });
+
+        if mode == 2 {
+            return Some(Err(pt::doorbell_refuse::BAD_TIME0));
+        }
         Some(Ok(()))
+    }
+
+    /// M2 stepped simulator: advances pending batch on each poll inside `submit_and_wait_slot`.
+    /// Poll 1 releases `HOST_SEMA` (BEFORE copy -> kills `M1b`).
+    /// Poll 2 injects mid-wait RC (`M10`) or shutdown (`L1`) if configured.
+    /// Poll 3 checks staging snapshot immutability, executes copies, and releases `CE_SEMA`.
+    pub(super) unsafe fn on_poll(_slot: usize, gpu_id: u32, e: &CePtEngine) {
+        let mode = SIM_MODE.load(Ordering::SeqCst);
+        if mode == 0 {
+            return;
+        }
+        let mut guard = PENDING_BATCH.lock().unwrap();
+        let Some(ref mut b) = *guard else {
+            return;
+        };
+        b.polls = b.polls.wrapping_add(1);
+
+        let shutdown_at = SIM_SHUTDOWN_ON_POLL.load(Ordering::SeqCst);
+        if shutdown_at != 0 && b.polls == shutdown_at {
+            crate::gsp_bringup::tests::test_set_gpu_shutdown_flag(gpu_id, true);
+        }
+
+        let rc_at = SIM_RC_ON_POLL.load(Ordering::SeqCst);
+        if (mode == 4 && b.polls == 2) || (rc_at != 0 && b.polls == rc_at) {
+            let _ = note_rc(gpu_id, e.chid, e.engine_type, 31);
+            return;
+        }
+
+        if mode == 3 {
+            // Hang mode: optionally show GP_GET progress for a few polls (testing watchdog),
+            // never release CE_SEMA.
+            let prog = SIM_PROGRESS_POLLS.load(Ordering::SeqCst);
+            if prog != 0 && b.polls <= prog && b.userd_cpu != 0 {
+                let gp_get_ptr = (b.userd_cpu as *mut u8)
+                    .add(scrub::USERD_GP_GET as usize)
+                    .cast::<u32>();
+                ptr::write_volatile(gp_get_ptr, b.polls);
+            }
+            return;
+        }
+
+        let sd_complete = SIM_SHUTDOWN_COMPLETE_POLL.load(Ordering::SeqCst);
+        if shutdown_at != 0 {
+            if sd_complete != 0 && b.polls == sd_complete {
+                execute_pending(b, true);
+            }
+            return;
+        }
+
+        if mode == 1 {
+            if b.polls == 1 && !b.host_released {
+                b.host_released = true;
+                if b.ring_cpu != 0 {
+                    let host_ptr = (b.ring_cpu as *mut u8)
+                        .add(pt::CE_PT_HOST_SEMA_OFFSET as usize)
+                        .cast::<u32>();
+                    ptr::write_volatile(host_ptr, b.host_ticket);
+                    record_order(OrderEvent::HostSema(b.host_ticket));
+                }
+            } else if b.polls >= 3 && !b.executed {
+                execute_pending(b, true);
+            }
+        }
     }
 }

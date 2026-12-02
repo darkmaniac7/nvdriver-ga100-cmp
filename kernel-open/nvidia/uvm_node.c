@@ -47,6 +47,7 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 extern void nv_rs_uvm_pt_pool_shutdown_locked(u32 gpu_id);
+extern void nv_rs_uvm_ce_pt_abandon_locked(u32 gpu_id);
 extern bool nv_rs_gsp_fault_pending_locked(void);
 extern u32 nv_rs_gsp_fault_service_locked(void);
 extern u32 nv_rs_uvm_pt_pool_stats_read(u32 *out_gpu, u64 *out_vals, u32 cap);
@@ -116,6 +117,7 @@ void nv_rs_uvm_pt_auto_median_log(u32 gpu_id, u32 mode, u32 reasons, u64 median_
 void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode);
 bool nv_rs_uvm_pt_ce_write(void);
 void nv_rs_uvm_ce_pt_log(u32 gpu_id, u32 event, u64 a, u64 b, u64 c, u64 d);
+void nv_rs_uvm_ce_pt_abandon(u32 gpu_id);
 
 /* Opt-in: UVM GPU page-table pages from a per-GPU VRAM pool (see uvm_node.rs VidPtPool).
  * 0 = sysmem page tables (default, baseline),
@@ -350,6 +352,43 @@ void nv_rs_uvm_ce_pt_log(u32 gpu_id, u32 event, u64 a, u64 b, u64 c, u64 d)
                 gpu_id, (unsigned long long)a, (unsigned long long)b,
                 (unsigned long long)c, (unsigned long long)d);
         break;
+    case 5:
+        pr_warn("nvidia_rs: uvm_pt_ce_write gpu=0x%08x CE/PCE overlap with scrubber "
+                "ce=COPY%llu pce_mask=0x%llx scrub_pce=0x%llx scrub_ce=0x%llx\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    case 6:
+        pr_warn("nvidia_rs: uvm_pt_ce_write gpu=0x%08x stop unconfirmed reason=%llu "
+                "detail=0x%llx ops=%llu fallbacks=%llu; quarantining batch pages\n",
+                gpu_id, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c, (unsigned long long)d);
+        break;
+    case 7: {
+        const char *src = "unknown";
+        if (d == 0)
+            src = "live";
+        else if (d == 1)
+            src = "cached";
+        else if (d == 2)
+            src = "mismatch";
+        else if (d == 3)
+            src = "live_zero";
+        else if (d == 4)
+            src = "unavailable";
+        if (d == 2) {
+            pr_warn("nvidia_rs: uvm_pt_ce_write gpu=0x%08x pce ce=COPY%llu status=0x%llx "
+                    "live=0x%llx plan=0x%llx src=%s\n",
+                    gpu_id, (unsigned long long)a, (unsigned long long)b,
+                    (unsigned long long)(c >> 32), (unsigned long long)(c & 0xffffffffULL), src);
+        } else {
+            pr_info("nvidia_rs: uvm_pt_ce_write gpu=0x%08x pce ce=COPY%llu status=0x%llx "
+                    "live=0x%llx plan=0x%llx src=%s\n",
+                    gpu_id, (unsigned long long)a, (unsigned long long)b,
+                    (unsigned long long)(c >> 32), (unsigned long long)(c & 0xffffffffULL), src);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -787,6 +826,19 @@ void nv_rs_uvm_lock_under_rmapi(void)
 
 void nv_rs_uvm_unlock_under_rmapi(void)
 {
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* Abandons any kept CE PT page tree of gpu_id after GSP-RM teardown could not verify GPU stop
+ * (rmapi_node::gsp_end_session). Caller holds nv_rs_rmapi_lock; takes nv_rs_uvm_lock in canonical
+ * order (nv_rs_rmapi_lock -> nv_rs_uvm_lock). No-op when uvm_pt_ce_write=N. */
+void nv_rs_uvm_ce_pt_abandon(u32 gpu_id)
+{
+    if (!uvm_pt_ce_write || !gpu_id)
+        return;
+    nv_rs_rmapi_node_assert_held();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_ce_pt_abandon_locked(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 

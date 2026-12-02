@@ -1640,7 +1640,7 @@ unsafe fn gsp_end_session(gpu_id: u32) -> bool {
     let stopped = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
     if !stopped {
         crate::ce_scrub::abandon_tree_of_unstopped_gpu(gpu_id);
-        crate::ce_pt::mark_unstopped_gpu(gpu_id);
+        crate::ce_pt::abandon_tree_of_unstopped_gpu(gpu_id);
     }
     stopped
 }
@@ -4096,8 +4096,27 @@ pub(crate) unsafe fn gpu_arch_family(
 
 /// Returns `true` when `gpu_id` uses 6-level 57-bit MMU V3 (Hopper, Blackwell, Rubin;
 /// excludes Ada `0x190`, which uses 5-level 49-bit MMU V2).
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+static TEST_GPU_MMU_V3_OVERRIDE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_gpu_mmu_v3_override(val: Option<bool>) {
+    let enc = match val {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    TEST_GPU_MMU_V3_OVERRIDE.store(enc, core::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_uses_mmu_v3(gpu_id: u32) -> bool {
+    #[cfg(test)]
+    match TEST_GPU_MMU_V3_OVERRIDE.load(core::sync::atomic::Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     gpu_arch_family(gpu_id)
         .is_some_and(|f| f.mmu_format() == nv_rs_core::gpu::chip_arch::MmuFormat::Ver3)
 }
@@ -8313,7 +8332,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void, holds_rm_ap
 #[inline(never)]
 pub(crate) unsafe fn flush_gpu_tlb_aperture(gpu_id: u32, pdb_phys: u64, pdb_is_video: bool) -> bool {
     #[cfg(test)]
-    test_trace::record(test_trace::TraceEvent::FlushTlb(gpu_id, pdb_phys, pdb_is_video));
+    {
+        test_trace::record(test_trace::TraceEvent::FlushTlb(gpu_id, pdb_phys, pdb_is_video));
+        crate::ce_pt::test_hooks::record_order(crate::ce_pt::test_hooks::OrderEvent::FlushTlb(
+            gpu_id, pdb_phys,
+        ));
+    }
     let ok = if gpu_id != 0 && crate::gsp_bringup::has_active_session(gpu_id) {
         gsp_invalidate_tlb(gpu_id, pdb_phys, pdb_is_video)
     } else {
@@ -22601,6 +22625,43 @@ pub(crate) unsafe fn test_clear_ce_scrub_meta(gpu_id: u32) {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_rpc_lock_busy(busy: bool) {
+    two_session_gr_tests::set_rpc_lock_busy_inner(busy);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_setup_ce_pt_gpu_meta_slot(
+    slot: usize,
+    gpu_id: u32,
+    fault_buf_size: u32,
+    ce_stubbed_mask: u32,
+    ce_init_failed: bool,
+    ce_pce_masks: &[(usize, u32)],
+    engine_runlists: &[(usize, u8)],
+) {
+    let tbl = &mut *ptr::addr_of_mut!(GSP_GPU_META);
+    tbl[slot].reset_in_place();
+    if gpu_id == 0 {
+        return;
+    }
+    tbl[slot].gpu_id = gpu_id;
+    tbl[slot].synced = true;
+    tbl[slot].ce_fault_buf_size = fault_buf_size;
+    tbl[slot].ce_stubbed_mask = ce_stubbed_mask;
+    tbl[slot].ce_init_failed = ce_init_failed;
+    for &(ce, mask) in ce_pce_masks {
+        if ce < tbl[slot].ce_pce_masks.len() {
+            tbl[slot].ce_pce_masks[ce] = mask;
+        }
+    }
+    for &(eng, rl) in engine_runlists {
+        if eng < tbl[slot].engine_to_runlist.len() {
+            tbl[slot].engine_to_runlist[eng] = rl;
+        }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_clear_ce_scrub_logs() {
     if let Ok(mut logs) = two_session_gr_tests::CE_SCRUB_LOGS.lock() {
         logs.clear();
@@ -22738,6 +22799,17 @@ fn ce_scrub_fb_bounds_fails_closed_on_missing_or_whole_fb_region() {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_setup_ce_pt_gpu_meta(
+    gpu_id: u32,
+    fault_buf_size: u32,
+    ce_stubbed_mask: u32,
+    ce_pce_masks: &[(usize, u32)],
+    engine_runlists: &[(usize, u8)],
+) {
+    test_setup_ce_pt_gpu_meta_slot(0, gpu_id, fault_buf_size, ce_stubbed_mask, false, ce_pce_masks, engine_runlists);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 mod two_session_gr_tests {
     use super::*;
     use core::ffi::c_void;
@@ -22748,9 +22820,24 @@ mod two_session_gr_tests {
     pub(super) static MOCK_PCI_GPU_ID: AtomicU32 = AtomicU32::new(0);
     pub(super) static MOCK_RUNTIME_ENGINES: AtomicBool = AtomicBool::new(false);
 
+    static TEST_RPC_LOCK_BUSY: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn set_rpc_lock_busy_inner(busy: bool) {
+        TEST_RPC_LOCK_BUSY.store(busy, Ordering::SeqCst);
+    }
+
     #[no_mangle]
     extern "C" fn nv_rs_gsp_rpc_lock() {
         GSP_RPC_LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[no_mangle]
+    extern "C" fn nv_rs_gsp_rpc_trylock() -> i32 {
+        if TEST_RPC_LOCK_BUSY.load(Ordering::SeqCst) {
+            0
+        } else {
+            GSP_RPC_LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
     }
     #[no_mangle]
     extern "C" fn nv_rs_gsp_rpc_unlock() {}
@@ -23334,6 +23421,10 @@ mod two_session_gr_tests {
     extern "C" fn nv_rs_uvm_free_fault_ring(_p: *mut c_void, _s: u32) {}
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_pool_shutdown(_gpu_id: u32) {}
+    #[no_mangle]
+    extern "C" fn nv_rs_uvm_ce_pt_abandon(gpu_id: u32) {
+        unsafe { crate::uvm_node::nv_rs_uvm_ce_pt_abandon_locked(gpu_id) };
+    }
 
     #[no_mangle]
     extern "C" fn nv_rs_dma_unmap(

@@ -26,6 +26,11 @@ void nv_rs_gsp_rpc_lock(void)
     mutex_lock(&nv_rs_gsp_rpc_mutex);
 }
 
+int nv_rs_gsp_rpc_trylock(void)
+{
+    return mutex_trylock(&nv_rs_gsp_rpc_mutex);
+}
+
 void nv_rs_gsp_rpc_unlock(void)
 {
     mutex_unlock(&nv_rs_gsp_rpc_mutex);

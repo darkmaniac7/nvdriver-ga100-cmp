@@ -30,6 +30,7 @@ void nv_rs_firmware_release(void *handle);
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
 void nv_rs_gsp_rpc_lock(void);
+int nv_rs_gsp_rpc_trylock(void);
 void nv_rs_gsp_rpc_unlock(void);
 unsigned long nv_rs_gpu_registry_lock(void);
 void nv_rs_gpu_registry_unlock(unsigned long flags);

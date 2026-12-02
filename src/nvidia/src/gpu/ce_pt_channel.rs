@@ -27,8 +27,6 @@ use crate::uvm::pushbuffer::{
 pub const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 /// `BLACKWELL_DMA_COPY_B` (`clcab5.h`).
 pub const BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
-/// `NV2080_CTRL_CMD_CE_GET_ALL_PHYSICAL_CAPS` (`ctrl2080ce.h`, 136-byte layout on Blackwell).
-pub const CMD_CE_GET_ALL_PHYSICAL_CAPS: u32 = 0x2080_2a0b;
 /// Bit 30 (`RUNLIST_DOORBELL_ENABLE`) required in GB202 work-submit tokens.
 pub const GB202_DOORBELL_TOKEN_BIT30: u32 = 1 << 30;
 /// `NV_PMC_BOOT_42` implementation ID for GB202 (`0x2`).
@@ -111,13 +109,31 @@ pub const DEVICE_ALLOC_PARAMS_BYTES: usize = 0x38;
 pub const SUBDEVICE_ALLOC_PARAMS_BYTES: usize = 4;
 pub const WORK_SUBMIT_TOKEN_BYTES: usize = 4;
 
-/// Synchronous timeout for one CE PT batch (`250 ms`). Normal 128 KiB batches finish in
-/// `15-50 us`; exceeding this trips immediate fallback to CPU BAR1 writes.
-pub const CE_PT_TIMEOUT_NS: u64 = 250_000_000;
+/// Self-test timeout (`250 ms`), matching `ce_scrub_channel::SCRUB_SELFTEST_BASE_NS`.
+/// Runs at pool creation before user channels contend on the async CE.
+pub const CE_PT_SELFTEST_TIMEOUT_NS: u64 = ce_scrub_channel::SCRUB_SELFTEST_BASE_NS;
+/// Runtime stall budget without GP_GET / semaphore progress (`4 s`), matching stock
+/// `GPU_TIMEOUT_DEFAULT` and `ce_scrub_channel::SCRUB_STALL_NS`.
+pub const CE_PT_RUNTIME_STALL_NS: u64 = ce_scrub_channel::SCRUB_STALL_NS;
+/// Hard ceiling (`8 s`) for a runtime CE PT wait even when progress is observed.
+pub const CE_PT_RUNTIME_MAX_NS: u64 = 8_000_000_000;
+/// Bounded wait (`50 ms`) to acquire `GspRpcGuard` before posting a CE PT doorbell.
+pub const CE_PT_DOORBELL_WAIT_NS: u64 = 50_000_000;
 /// Spin tightly with `cpu_relax` for the first `500 us` before yielding `10 us` between polls.
 pub const CE_PT_SPIN_NS: u64 = 500_000;
 /// Bounded wait in PCI `.shutdown` for an already-in-flight synchronous CE PT submission.
 pub const CE_PT_SHUTDOWN_QUIESCE_NS: u64 = 20_000_000;
+
+/// Whether a runtime CE PT wait due at `deadline_ns` (`t_wait_start + stall_ns`) is hung at `now`:
+/// past `deadline_ns` with no progress (GP_GET, host semaphore, or CE semaphore) for `stall_ns`,
+/// or more than `stall_ns` past `deadline_ns` regardless of progress (exact `ce_scrub::round_hung`
+/// semantics).
+#[inline]
+pub const fn pt_wait_hung(now: u64, deadline_ns: u64, progress_ns: u64, stall_ns: u64) -> bool {
+    now >= deadline_ns
+        && (now.saturating_sub(progress_ns) >= stall_ns
+            || now.saturating_sub(deadline_ns) >= stall_ns)
+}
 
 /// Returns `true` when `pte_count` meets or exceeds the CE bulk write threshold (`>= 64` PTEs).
 #[inline]
@@ -184,6 +200,7 @@ pub mod doorbell_refuse {
     pub const BAD_TIME0: u32 = 9;
     pub const BAD_BOOT42: u32 = 10;
     pub const WRITE_FAILED: u32 = 11;
+    pub const RPC_LOCK_TIMEOUT: u32 = 12;
 }
 
 /// Classifies a BAR0 `NV_VIRTUAL_FUNCTION_TIME_0` (`0x00bb_0080`) read result `(rc, time0)`.
@@ -350,25 +367,33 @@ fn caps_present_mask(caps: &[u8]) -> u64 {
     present
 }
 
-/// Selects one async non-GRCE Copy Engine `(ce_idx, pce_mask)` for the CE PT channel.
+/// Selects one async non-GRCE Copy Engine `(ce_idx, pce_mask, overlapped)` for the CE PT channel.
 ///
 /// - Uses the exact 136-byte `NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS` layout: 2-byte caps rows at
 ///   `caps[2 * ce..2 * ce + 2]` and `u64 present` mask at `caps[128..136]`.
 /// - Calls `has_runlist(copy_engine_type(ce))` and `pce_mask(ce)` for each present non-GRCE
 ///   async candidate (`COPY2..COPY9`).
-/// - Prefers the highest-index valid async CE with a non-zero PCE mask (e.g. `COPY5` on
-///   GB202, highest async `COPYk` on GA100) to avoid GRCE `COPY0`/`COPY1` and reduce
-///   contention with default `COPY2` users.
+/// - Prefers a non-GRCE async CE whose PCE mask and CE index are completely disjoint from
+///   `(avoid_pce_mask, avoid_ce_mask)` (active CE scrubber lanes, L3) so PT batches never queue
+///   behind 256 MiB scrub launches or share an engine reset domain with a scrub lane, breaking
+///   ties toward the highest async CE index (note: on GB202, LCE5 may still share PCEs with GRCE0
+///   per GSP mapping, so final default-on CE choice is settled by silicon A/B).
+/// - Only when every valid async CE overlaps the scrubber does it fall back to the highest valid
+///   async CE and return `overlapped = true` so the caller logs the overlap.
 /// - On GB202 (`use_blackwell_ce_caps`), requires `pce_mask(ce) == Some(m)` with `m != 0`
 ///   (stripping stubbed LCEs; never falls back to `COPY2` or unknown PCE masks).
 pub fn select_pt_ce(
     profile: &CePtChipProfile,
     caps: Option<&[u8]>,
+    avoid_pce_mask: u32,
+    avoid_ce_mask: u32,
     mut has_runlist: impl FnMut(u32) -> bool,
     mut pce_mask: impl FnMut(u32) -> Option<u32>,
-) -> Option<(u32, u32)> {
-    let mut best_known: Option<(u32, u32)> = None;
-    let mut best_unknown: Option<u32> = None;
+) -> Option<(u32, u32, bool)> {
+    let mut best_disjoint_known: Option<(u32, u32)> = None;
+    let mut best_overlap_known: Option<(u32, u32)> = None;
+    let mut best_disjoint_unknown: Option<u32> = None;
+    let mut best_overlap_unknown: Option<u32> = None;
     let mut any_known = false;
     if let Some(buf) = caps {
         if buf.len() >= CE_GET_ALL_CAPS_BYTES {
@@ -379,16 +404,26 @@ pub fn select_pt_ce(
                 let is_present = (present & (1u64 << ce)) != 0;
                 let is_grce = (buf[row] & CE_CAPS_GRCE) != 0;
                 if is_present && !is_grce && has_runlist(copy_engine_type(ce)) {
+                    let ce_bit = 1u32 << ce;
                     match pce_mask(ce) {
                         Some(m) => {
                             any_known = true;
                             if m != 0 {
-                                best_known = Some((ce, m));
+                                let overlaps = (avoid_ce_mask & ce_bit) != 0
+                                    || (m & avoid_pce_mask) != 0;
+                                if !overlaps {
+                                    best_disjoint_known = Some((ce, m));
+                                } else {
+                                    best_overlap_known = Some((ce, m));
+                                }
                             }
                         }
                         None => {
-                            if best_unknown.is_none() {
-                                best_unknown = Some(ce);
+                            let overlaps = (avoid_ce_mask & ce_bit) != 0;
+                            if !overlaps {
+                                best_disjoint_unknown = Some(ce);
+                            } else if best_overlap_unknown.is_none() {
+                                best_overlap_unknown = Some(ce);
                             }
                         }
                     }
@@ -397,19 +432,27 @@ pub fn select_pt_ce(
             }
         }
     }
-    if best_known.is_some() {
-        return best_known;
+    if let Some((ce, m)) = best_disjoint_known {
+        return Some((ce, m, false));
+    }
+    if let Some((ce, m)) = best_overlap_known {
+        return Some((ce, m, true));
     }
     if !profile.use_blackwell_ce_caps {
         if !any_known {
-            if let Some(ce) = best_unknown {
-                return Some((ce, 0));
+            if let Some(ce) = best_disjoint_unknown {
+                return Some((ce, 0, false));
+            }
+            if let Some(ce) = best_overlap_unknown {
+                return Some((ce, 0, true));
             }
         }
         if has_runlist(copy_engine_type(SCRUB_FALLBACK_CE)) {
             let mask = pce_mask(SCRUB_FALLBACK_CE).unwrap_or(0);
             if mask != 0 || !any_known {
-                return Some((SCRUB_FALLBACK_CE, mask));
+                let overlaps = (avoid_ce_mask & (1u32 << SCRUB_FALLBACK_CE)) != 0
+                    || (mask & avoid_pce_mask) != 0;
+                return Some((SCRUB_FALLBACK_CE, mask, overlaps));
             }
         }
     }
@@ -561,15 +604,65 @@ mod tests {
         let chosen = select_pt_ce(
             &gb,
             Some(&caps),
+            0,
+            0,
             |eng| matches!(eng, 11 | 13 | 14), // COPY2, COPY4, COPY5
             |ce| match ce {
                 2 => Some(0), // stub LCE
-                4 => Some(0x10),
-                5 => Some(0x20),
+                4 => Some(0x03),
+                5 => Some(0x0c),
                 _ => None,
             },
         );
-        assert_eq!(chosen, Some((5, 0x20)));
+        assert_eq!(chosen, Some((5, 0x0c, false)));
+
+        // L3: if the scrubber holds COPY5 (pce_mask 0x0c), PT writer picks disjoint COPY4
+        let disjoint = select_pt_ce(
+            &gb,
+            Some(&caps),
+            0x0c,
+            1 << 5,
+            |eng| matches!(eng, 11 | 13 | 14),
+            |ce| match ce {
+                2 => Some(0),
+                4 => Some(0x03),
+                5 => Some(0x0c),
+                _ => None,
+            },
+        );
+        assert_eq!(disjoint, Some((4, 0x03, false)));
+
+        // L3: if the scrubber holds COPY4 (pce_mask 0x03), PT writer picks disjoint COPY5
+        let disjoint5 = select_pt_ce(
+            &gb,
+            Some(&caps),
+            0x03,
+            1 << 4,
+            |eng| matches!(eng, 11 | 13 | 14),
+            |ce| match ce {
+                2 => Some(0),
+                4 => Some(0x03),
+                5 => Some(0x0c),
+                _ => None,
+            },
+        );
+        assert_eq!(disjoint5, Some((5, 0x0c, false)));
+
+        // L3: if every valid async CE overlaps the scrubber, return overlapped=true so caller logs it
+        let forced_overlap = select_pt_ce(
+            &gb,
+            Some(&caps),
+            0x0f,
+            (1 << 4) | (1 << 5),
+            |eng| matches!(eng, 11 | 13 | 14),
+            |ce| match ce {
+                2 => Some(0),
+                4 => Some(0x03),
+                5 => Some(0x0c),
+                _ => None,
+            },
+        );
+        assert_eq!(forced_overlap, Some((5, 0x0c, true)));
 
         // Rebuilt present mask when GSP-RM leaves caps[128..136] zero
         caps[128..136].fill(0);
@@ -577,22 +670,47 @@ mod tests {
             select_pt_ce(
                 &gb,
                 Some(&caps),
+                0,
+                0,
                 |eng| matches!(eng, 13 | 14),
                 |ce| if ce == 4 { Some(0x10) } else if ce == 5 { Some(0x20) } else { Some(0) },
             ),
-            Some((5, 0x20))
+            Some((5, 0x20, false))
         );
 
         // If all GB202 async LCEs are stubs (pce=0) or unknown, fail closed (no COPY2 fallback)
-        assert_eq!(select_pt_ce(&gb, Some(&caps), |_| true, |_| Some(0)), None);
-        assert_eq!(select_pt_ce(&gb, Some(&caps), |_| true, |_| None), None);
+        assert_eq!(select_pt_ce(&gb, Some(&caps), 0, 0, |_| true, |_| Some(0)), None);
+        assert_eq!(select_pt_ce(&gb, Some(&caps), 0, 0, |_| true, |_| None), None);
 
         // GA100 falls back to COPY2 when caps query fails and COPY2 has a runlist
         let ga = CePtChipProfile::ga100();
         assert_eq!(
-            select_pt_ce(&ga, None, |eng| eng == copy_engine_type(2), |_| Some(0x4)),
-            Some((2, 0x4))
+            select_pt_ce(&ga, None, 0, 0, |eng| eng == copy_engine_type(2), |_| Some(0x4)),
+            Some((2, 0x4, false))
         );
+        assert_eq!(
+            select_pt_ce(&ga, None, 0x4, 1 << 2, |eng| eng == copy_engine_type(2), |_| Some(0x4)),
+            Some((2, 0x4, true))
+        );
+    }
+
+    #[test]
+    fn runtime_watchdog_progress_and_hard_cap() {
+        let t0 = 1_000_000_000u64;
+        let stall = CE_PT_RUNTIME_STALL_NS;
+        let deadline = t0 + stall;
+        // Before deadline: never hung even with no progress
+        assert!(!pt_wait_hung(deadline - 1, deadline, t0, stall));
+        // At deadline with no progress since t0: hung
+        assert!(pt_wait_hung(deadline, deadline, t0, stall));
+        // Past deadline but recent progress: NOT hung yet
+        assert!(!pt_wait_hung(deadline + 1_000_000, deadline, deadline - 100_000, stall));
+        // Still showing progress past 2x stall (8s hard ceiling): hung
+        assert!(pt_wait_hung(deadline + stall, deadline, deadline + stall - 1, stall));
+        // Self-test stays 250 ms while runtime stall is 4 s and hard cap is 8 s
+        assert_eq!(CE_PT_SELFTEST_TIMEOUT_NS, 250_000_000);
+        assert_eq!(CE_PT_RUNTIME_STALL_NS, 4_000_000_000);
+        assert_eq!(CE_PT_RUNTIME_MAX_NS, 8_000_000_000);
     }
 
     #[test]
@@ -621,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn rm_rpc_param_sizes_match_ce_scrub_and_gsp_580_abi() {
+    fn rm_rpc_param_sizes_match_ce_scrub_and_gsp_abi() {
         use crate::gpu::gsp_cuda_mem_580::{SET_PAGE_DIR_CTRL_BYTES, TSG_PROMOTE_FAULT_BUF_BYTES};
         use crate::rmapi::gsp_route::{
             ChannelAllocLayout, TSG_ALLOC_PARAMS_BYTES_580, TSG_ALLOC_PARAMS_BYTES_615,

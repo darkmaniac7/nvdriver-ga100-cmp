@@ -258,7 +258,9 @@ struct PtPage {
     is_video: core::cell::Cell<bool>,
     /// Lifecycle state (`PT_STATE_LIVE`, `PT_STATE_PENDING_FREE`, `PT_STATE_REUSABLE`).
     state: core::cell::Cell<u8>,
-    _pad: u8,
+    /// H1 quarantine: an unconfirmed CE PT failure may still execute a queued DMA write into
+    /// this VRAM page, so it MUST NOT return to `VidPtPool` for the rest of the session.
+    quarantined: core::cell::Cell<bool>,
     /// Exact 512-bit leaf-PTE occupancy mask (zero BAR1 reads on unmap/conflict check):
     /// - `PT_LEVEL_PTE_4K`: bits `0..512` = live 4 KiB PTEs.
     /// - `PT_LEVEL_PTE_64K`: bits `0..32` in word 0 = live 64 KiB BIG PTEs.
@@ -279,7 +281,7 @@ impl PtPage {
             level: core::cell::Cell::new(level),
             is_video: core::cell::Cell::new(is_video),
             state: core::cell::Cell::new(PT_STATE_LIVE),
-            _pad: 0,
+            quarantined: core::cell::Cell::new(false),
             live_mask: [
                 core::cell::Cell::new(z),
                 core::cell::Cell::new(z),
@@ -303,6 +305,7 @@ impl PtPage {
         self.level.set(level);
         self.is_video.set(is_video);
         self.state.set(PT_STATE_LIVE);
+        self.quarantined.set(false);
         self.mask_clear_all();
     }
 
@@ -1258,7 +1261,9 @@ impl SysmemPageTree {
                 continue;
             }
             if page.is_video.get() {
-                pt_pool_free(gpu_id, session, page.phys.get());
+                if !page.quarantined.get() {
+                    pt_pool_free(gpu_id, session, page.phys.get());
+                }
             } else {
                 unsafe { nv_rs_uvm_free_pt_page(cpu) };
             }
@@ -1347,7 +1352,7 @@ impl SysmemPageTree {
     #[inline]
     fn sync_pt_writes(&self) {
         #[cfg(not(nv_rs_edu_guest))]
-        self.flush_ce_pt_batch();
+        let _ = self.flush_ce_pt_batch();
         if self.vid_pages.get() != 0 {
             if self.leaf_4k_sysmem() {
                 pt_pool_sync_if_written(self.gpu_id, self.pt_session, &self.io);
@@ -1358,15 +1363,30 @@ impl SysmemPageTree {
     }
 
     /// Commits any pending batched CE VRAM 4 KiB page-table copies (`uvm_pt_ce_write=1`).
-    /// On CE failure/timeout/RC/shutdown, seamlessly falls back to writing every staged entry
-    /// through CPU BAR1 + `pt_pool_sync` BEFORE linking any brand-new `PDE0` entries.
+    ///
+    /// - L6: verifies `batch.owner_tree == self` before submitting or linking any `PDE0`s.
+    /// - N1: unconditionally calls `pt_pool_sync_if_written` before CE submit (fast counter compare
+    ///   when nothing was written) so no prior posted BAR1 store can race CE DMA.
+    /// - H1 fail-closed:
+    ///   - `SubmitOutcome::Done`: VRAM contents are globally visible -> link new `PDE0`s.
+    ///   - `SubmitOutcome::FallbackBar1`: GSP-RM confirmed channel stop + client free -> rewrite
+    ///     every op over BAR1 + `pt_pool_sync`, then link new `PDE0`s.
+    ///   - `SubmitOutcome::UnconfirmedQuarantine`: stop NOT confirmed (or GPU shutting down) ->
+    ///     quarantine every pool page named by the batch for the rest of the session, link ZERO
+    ///     `PDE0`s, reset batch, and return `false` so callers fail the operation cleanly.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn flush_ce_pt_batch(&self) {
+    fn flush_ce_pt_batch(&self) -> bool {
+        use crate::ce_pt::SubmitOutcome;
         let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
         let len = batch.len;
         if len == 0 {
-            return;
+            return true;
+        }
+        let self_ptr = self as *const Self as usize;
+        if batch.owner_tree != self_ptr {
+            // L6: refuse to submit or link a batch owned by a different tree.
+            return false;
         }
         let gpu_id = batch.gpu_id;
         let session = batch.session;
@@ -1385,46 +1405,79 @@ impl SysmemPageTree {
             };
             i += 1;
         }
-        if batch.has_existing_dst {
-            // Drain any pending CPU WC BAR1 stores before CE DMA writes to existing PT pages.
-            pt_pool_sync_if_written(gpu_id, session, &self.io);
-        }
-        let ce_ok = unsafe { crate::ce_pt::submit_and_wait(gpu_id, session, &batch.copy_ops[..len]) };
-        if !ce_ok {
-            // Seamless BAR1 fallback: write every staged entry from coherent sysmem (or 0 for
-            // bulk unmap) into BAR1 and flush before publishing any newly allocated PDE0 slot.
-            let mut j = 0usize;
-            while j < len {
-                let op = batch.ops[j];
-                let qwords = (op.byte_len / 8) as usize;
-                let mut k = 0usize;
-                if op.staging_off == CE_PT_ZERO_SENTINEL {
-                    while k < qwords {
-                        unsafe {
-                            nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, 0);
+        // N1: unconditionally drain any pending CPU WC BAR1 stores before CE DMA submit.
+        pt_pool_sync_if_written(gpu_id, session, &self.io);
+
+        let outcome =
+            unsafe { crate::ce_pt::submit_and_wait(gpu_id, session, &batch.copy_ops[..len]) };
+        let slice = self.pages.as_slice();
+        match outcome {
+            SubmitOutcome::Done => {}
+            SubmitOutcome::FallbackBar1 => {
+                // Confirmed stop + free: safe to rewrite every staged entry over BAR1 and sync
+                // before publishing any newly allocated PDE0 slot.
+                let mut j = 0usize;
+                while j < len {
+                    let op = batch.ops[j];
+                    let qwords = (op.byte_len / 8) as usize;
+                    let mut k = 0usize;
+                    if op.staging_off == CE_PT_ZERO_SENTINEL {
+                        while k < qwords {
+                            unsafe {
+                                nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, 0);
+                            }
+                            pt_pool_note_write();
+                            k += 1;
                         }
-                        pt_pool_note_write();
-                        k += 1;
-                    }
-                } else {
-                    let src_q = unsafe {
-                        batch.staging_cpu.add(op.staging_off as usize) as *const u64
-                    };
-                    while k < qwords {
-                        let v = unsafe { ptr::read_volatile(src_q.add(k)) };
-                        unsafe {
-                            nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, v);
+                    } else {
+                        let src_q = unsafe {
+                            batch.staging_cpu.add(op.staging_off as usize) as *const u64
+                        };
+                        while k < qwords {
+                            let v = unsafe { ptr::read_volatile(src_q.add(k)) };
+                            unsafe {
+                                nv_rs_uvm_pt_io_write64(op.dst_io, (k as u32) * 8, v);
+                            }
+                            pt_pool_note_write();
+                            k += 1;
                         }
-                        pt_pool_note_write();
-                        k += 1;
                     }
+                    j += 1;
                 }
-                j += 1;
+                pt_pool_sync(gpu_id, session, &self.io);
             }
-            pt_pool_sync(gpu_id, session, &self.io);
+            SubmitOutcome::UnconfirmedQuarantine => {
+                // H1 fail-closed: channel may still execute the queued batch later. Do NOT link
+                // any new PDE0, and quarantine EVERY pool page named by this batch for the session.
+                let mut q = 0usize;
+                while q < len {
+                    let op = batch.ops[q];
+                    let pt_idx = op.target_pt_idx as usize;
+                    if pt_idx < slice.len() {
+                        let page = &slice[pt_idx];
+                        page.quarantined.set(true);
+                        if op.link_parent_p0 != u32::MAX {
+                            // Unlinked PT_STATE_RESERVED page: release the software slot while
+                            // leaking the VRAM pool page (do NOT call pt_pool_free).
+                            if !page.cpu.get().is_null() && page.is_video.get() {
+                                self.vid_pages.set(self.vid_pages.get().saturating_sub(1));
+                            }
+                            page.cpu.set(ptr::null_mut());
+                            page.phys.set(0);
+                            page.child_count.set(0);
+                            page.mask_clear_all();
+                            page.state.set(PT_STATE_REUSABLE);
+                            page.parent.set(self.free_slot_head.get());
+                            self.free_slot_head.set(pt_idx as u32);
+                        }
+                    }
+                    q += 1;
+                }
+                batch.reset();
+                return false;
+            }
         }
         // Publish brand-new 4 KiB leaf pages into PDE0 strictly AFTER VRAM contents are visible.
-        let slice = self.pages.as_slice();
         let mut m = 0usize;
         while m < len {
             let op = batch.ops[m];
@@ -1447,16 +1500,27 @@ impl SysmemPageTree {
                     parent_page.mask_clear_bit(usize::from(i0));
                     parent_page.write64(slot_off, 0);
                 }
+                #[cfg(test)]
+                crate::ce_pt::test_hooks::record_order(
+                    crate::ce_pt::test_hooks::OrderEvent::Pde0Write(pde),
+                );
                 parent_page.write64(slot_off + 8, pde);
             }
             m += 1;
         }
         batch.reset();
+        true
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn stage_ce_pt_zero_4k(&self, pt_page: &PtPage, start_slot: usize, count: usize) -> bool {
+    fn stage_ce_pt_zero_4k(
+        &self,
+        pt_idx: usize,
+        pt_page: &PtPage,
+        start_slot: usize,
+        count: usize,
+    ) -> bool {
         if !nv_rs_core::gpu::ce_pt_channel::should_use_ce_pt(count)
             || !pt_page.is_video.get()
             || self.pt_session == 0
@@ -1465,11 +1529,18 @@ impl SysmemPageTree {
         {
             return false;
         }
+        let self_ptr = self as *const Self as usize;
         let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
+        if batch.len != 0 && batch.owner_tree != self_ptr {
+            // L6: never flush or mix with another tree's batch.
+            return false;
+        }
         if batch.len >= nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS
             || (batch.len != 0 && (batch.gpu_id != self.gpu_id || batch.session != self.pt_session))
         {
-            self.flush_ce_pt_batch();
+            if !self.flush_ce_pt_batch() {
+                return false;
+            }
         }
         let Some((stg_cpu, stg_phys, zero_phys)) =
             (unsafe { crate::ce_pt::staging_buffer(self.gpu_id, self.pt_session) })
@@ -1477,6 +1548,7 @@ impl SysmemPageTree {
             return false;
         };
         if batch.len == 0 {
+            batch.owner_tree = self_ptr;
             batch.gpu_id = self.gpu_id;
             batch.session = self.pt_session;
             batch.staging_cpu = stg_cpu;
@@ -1494,9 +1566,9 @@ impl SysmemPageTree {
             link_parent_p0: u32::MAX,
             link_slot_i0: 0,
             link_pt_idx: 0,
+            target_pt_idx: pt_idx as u32,
         };
         batch.len = idx + 1;
-        batch.has_existing_dst = true;
         true
     }
 
@@ -1525,7 +1597,9 @@ impl SysmemPageTree {
                 self.free_slot_head.set(idx as u32);
                 if !cpu.is_null() {
                     if is_video {
-                        pt_pool_free(self.gpu_id, self.pt_session, phys);
+                        if !page.quarantined.get() {
+                            pt_pool_free(self.gpu_id, self.pt_session, phys);
+                        }
                         self.vid_pages.set(self.vid_pages.get().saturating_sub(1));
                     } else {
                         unsafe { nv_rs_uvm_free_pt_page(cpu) };
@@ -1902,20 +1976,27 @@ impl SysmemPageTree {
             && !self.leaf_4k_sysmem
             && crate::ce_pt::is_ready(self.gpu_id, self.pt_session)
         {
-            if self.try_stage_ce_pt_write_4k(p0, i0, start_slot, ptes) {
-                if !defer_flush {
-                    self.flush_ce_pt_batch();
+            match self.try_stage_ce_pt_write_4k(p0, i0, start_slot, ptes) {
+                StageCeResult::Staged => {
+                    if !defer_flush && !self.flush_ce_pt_batch() {
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
+                StageCeResult::FailedQuarantined => return false,
+                StageCeResult::UseBar1 => {}
             }
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = defer_flush;
         #[cfg(not(nv_rs_edu_guest))]
         {
+            let self_ptr = self as *const Self as usize;
             let batch = unsafe { &*ptr::addr_of!(CE_PT_BATCH) };
-            if batch.has_unlinked_slot(p0 as u32, i0) {
-                self.flush_ce_pt_batch();
+            if batch.owner_tree == self_ptr && batch.has_unlinked_slot(p0 as u32, i0) {
+                if !self.flush_ce_pt_batch() {
+                    return false;
+                }
             }
         }
         let Some(pt) = self.find_or_alloc_child(p0, i0, PT_LEVEL_PTE_4K) else {
@@ -1948,16 +2029,23 @@ impl SysmemPageTree {
         i0: u16,
         start_slot: usize,
         ptes: &[u64],
-    ) -> bool {
+    ) -> StageCeResult {
+        let self_ptr = self as *const Self as usize;
         let batch = unsafe { &mut *ptr::addr_of_mut!(CE_PT_BATCH) };
+        if batch.len != 0 && batch.owner_tree != self_ptr {
+            // L6: never flush or mix with another tree's batch.
+            return StageCeResult::UseBar1;
+        }
         if batch.has_unlinked_slot(p0 as u32, i0) {
-            self.flush_ce_pt_batch();
+            if !self.flush_ce_pt_batch() {
+                return StageCeResult::FailedQuarantined;
+            }
         }
         let existing_pt = self.find_child(p0, i0, PT_LEVEL_PTE_4K);
         if let Some(pt) = existing_pt {
             let pt_page = &self.pages.as_slice()[pt];
             if !pt_page.is_video.get() || pt_page.cpu.get().is_null() {
-                return false;
+                return StageCeResult::UseBar1;
             }
         }
         let need_bytes = if existing_pt.is_some() {
@@ -1969,14 +2057,17 @@ impl SysmemPageTree {
             || batch.staging_used + need_bytes > nv_rs_core::gpu::ce_pt_channel::CE_PT_STAGING_BYTES
             || (batch.len != 0 && (batch.gpu_id != self.gpu_id || batch.session != self.pt_session))
         {
-            self.flush_ce_pt_batch();
+            if !self.flush_ce_pt_batch() {
+                return StageCeResult::FailedQuarantined;
+            }
         }
         let Some((stg_cpu, stg_phys, zero_phys)) =
             (unsafe { crate::ce_pt::staging_buffer(self.gpu_id, self.pt_session) })
         else {
-            return false;
+            return StageCeResult::UseBar1;
         };
         if batch.len == 0 {
+            batch.owner_tree = self_ptr;
             batch.gpu_id = self.gpu_id;
             batch.session = self.pt_session;
             batch.staging_cpu = stg_cpu;
@@ -2004,15 +2095,15 @@ impl SysmemPageTree {
                 link_parent_p0: u32::MAX,
                 link_slot_i0: 0,
                 link_pt_idx: 0,
+                target_pt_idx: pt as u32,
             };
             batch.len = idx + 1;
             batch.staging_used = stg_off + need_bytes;
-            batch.has_existing_dst = true;
             pt_page.mask_set_range(start_slot, ptes.len());
-            true
+            StageCeResult::Staged
         } else {
             let Some(pt_raw) = self.alloc_raw_vid_pt_page_unzeroed() else {
-                return false;
+                return StageCeResult::UseBar1;
             };
             let end_slot = start_slot + ptes.len();
             let mut k = 0usize;
@@ -2041,10 +2132,11 @@ impl SysmemPageTree {
                 link_parent_p0: p0 as u32,
                 link_slot_i0: i0,
                 link_pt_idx: pt_raw as u32,
+                target_pt_idx: pt_raw as u32,
             };
             batch.len = idx + 1;
             batch.staging_used = stg_off + 4096;
-            true
+            StageCeResult::Staged
         }
     }
 
@@ -2160,7 +2252,7 @@ impl SysmemPageTree {
                     }
                     HugeMapResult::NoMemory => {
                         #[cfg(not(nv_rs_edu_guest))]
-                        self.flush_ce_pt_batch();
+                        let _ = self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -2190,7 +2282,7 @@ impl SysmemPageTree {
                     }
                     HugeMapResult::NoMemory => {
                         #[cfg(not(nv_rs_edu_guest))]
-                        self.flush_ce_pt_batch();
+                        let _ = self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -2242,7 +2334,7 @@ impl SysmemPageTree {
                     }
                     HugeMapResult::NoMemory => {
                         #[cfg(not(nv_rs_edu_guest))]
-                        self.flush_ce_pt_batch();
+                        let _ = self.flush_ce_pt_batch();
                         if cur > 0 {
                             self.unmap_range(base_va, cur);
                         }
@@ -2293,7 +2385,7 @@ impl SysmemPageTree {
             }
             if !self.write_pte_4k_batch_inner(va, &batch_buf[..chunk_pages], true) {
                 #[cfg(not(nv_rs_edu_guest))]
-                self.flush_ce_pt_batch();
+                let _ = self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base_va, cur);
                 }
@@ -2302,7 +2394,12 @@ impl SysmemPageTree {
             cur += (chunk_pages as u64) * PAGE_4K;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        self.flush_ce_pt_batch();
+        if !self.flush_ce_pt_batch() {
+            if cur > 0 {
+                self.unmap_range(base_va, cur);
+            }
+            return false;
+        }
         true
     }
 
@@ -2349,7 +2446,7 @@ impl SysmemPageTree {
             let page_idx = cur / PAGE_4K;
             if !phys_of(page_idx, &mut batch_buf[..chunk_pages]) {
                 #[cfg(not(nv_rs_edu_guest))]
-                self.flush_ce_pt_batch();
+                let _ = self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base, cur);
                     self.flush_tlb();
@@ -2370,7 +2467,7 @@ impl SysmemPageTree {
                         }
                         HugeMapResult::NoMemory => {
                             #[cfg(not(nv_rs_edu_guest))]
-                            self.flush_ce_pt_batch();
+                            let _ = self.flush_ce_pt_batch();
                             if cur > 0 {
                                 self.unmap_range(base, cur);
                                 self.flush_tlb();
@@ -2388,7 +2485,7 @@ impl SysmemPageTree {
             }
             if !self.write_pte_4k_batch_inner(va, &batch_buf[..chunk_pages], true) {
                 #[cfg(not(nv_rs_edu_guest))]
-                self.flush_ce_pt_batch();
+                let _ = self.flush_ce_pt_batch();
                 if cur > 0 {
                     self.unmap_range(base, cur);
                     self.flush_tlb();
@@ -2399,7 +2496,13 @@ impl SysmemPageTree {
             cur += (chunk_pages as u64) * PAGE_4K;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        self.flush_ce_pt_batch();
+        if !self.flush_ce_pt_batch() {
+            if cur > 0 {
+                self.unmap_range(base, cur);
+                self.flush_tlb();
+            }
+            return status::INVALID_STATE;
+        }
         status::OK
     }
 
@@ -2647,7 +2750,7 @@ impl SysmemPageTree {
                 if !cpu.is_null() {
                     if pt_page.is_video.get() {
                         #[cfg(not(nv_rs_edu_guest))]
-                        let ce_staged = self.stage_ce_pt_zero_4k(pt_page, start_slot, chunk_pages);
+                        let ce_staged = self.stage_ce_pt_zero_4k(pt, pt_page, start_slot, chunk_pages);
                         #[cfg(nv_rs_edu_guest)]
                         let ce_staged = false;
                         if !ce_staged {
@@ -2674,7 +2777,7 @@ impl SysmemPageTree {
             cur += chunk_bytes;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        self.flush_ce_pt_batch();
+        let _ = self.flush_ce_pt_batch();
     }
 
     #[inline(never)]
@@ -2708,7 +2811,7 @@ impl mmu_v2::PageTableOps for SysmemPageTree {
         #[cfg(not(nv_rs_edu_guest))]
         if pt_page.is_video.get()
             && !pt_page.cpu.get().is_null()
-            && self.stage_ce_pt_zero_4k(pt_page, start_slot, count)
+            && self.stage_ce_pt_zero_4k(page, pt_page, start_slot, count)
         {
             return;
         }
@@ -2720,7 +2823,7 @@ impl mmu_v2::PageTableOps for SysmemPageTree {
     }
     fn finish_bulk_pt_writes(&self) {
         #[cfg(not(nv_rs_edu_guest))]
-        self.flush_ce_pt_batch();
+        let _ = self.flush_ce_pt_batch();
     }
     fn mask_has_bit(&self, page: usize, bit: usize) -> bool {
         self.pages.as_slice()[page].mask_has_bit(bit)
@@ -2790,6 +2893,14 @@ static mut UVM_PHYS_BATCH_BUF: [u64; 512] = [0u64; 512];
 const CE_PT_ZERO_SENTINEL: u32 = u32::MAX;
 
 #[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageCeResult {
+    Staged,
+    UseBar1,
+    FailedQuarantined,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy)]
 struct CePtPendingOp {
     dst_fb_phys: u64,
@@ -2799,6 +2910,7 @@ struct CePtPendingOp {
     link_parent_p0: u32,
     link_slot_i0: u16,
     link_pt_idx: u32,
+    target_pt_idx: u32,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2811,11 +2923,13 @@ impl CePtPendingOp {
         link_parent_p0: u32::MAX,
         link_slot_i0: 0,
         link_pt_idx: 0,
+        target_pt_idx: u32::MAX,
     };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 struct CePtBatchState {
+    owner_tree: usize,
     gpu_id: u32,
     session: u64,
     staging_cpu: *mut u8,
@@ -2823,7 +2937,6 @@ struct CePtBatchState {
     zero_page_phys: u64,
     len: usize,
     staging_used: usize,
-    has_existing_dst: bool,
     ops: [CePtPendingOp; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
     copy_ops: [nv_rs_core::uvm::pushbuffer::CePhysCopyOp; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
 }
@@ -2831,6 +2944,7 @@ struct CePtBatchState {
 #[cfg(not(nv_rs_edu_guest))]
 impl CePtBatchState {
     const EMPTY: Self = Self {
+        owner_tree: 0,
         gpu_id: 0,
         session: 0,
         staging_cpu: ptr::null_mut(),
@@ -2838,7 +2952,6 @@ impl CePtBatchState {
         zero_page_phys: 0,
         len: 0,
         staging_used: 0,
-        has_existing_dst: false,
         ops: [CePtPendingOp::EMPTY; nv_rs_core::gpu::ce_pt_channel::CE_PT_MAX_BATCH_OPS],
         copy_ops: [nv_rs_core::uvm::pushbuffer::CePhysCopyOp {
             src_pa: 0,
@@ -2849,6 +2962,7 @@ impl CePtBatchState {
 
     #[inline]
     fn reset(&mut self) {
+        self.owner_tree = 0;
         self.gpu_id = 0;
         self.session = 0;
         self.staging_cpu = ptr::null_mut();
@@ -2856,7 +2970,6 @@ impl CePtBatchState {
         self.zero_page_phys = 0;
         self.len = 0;
         self.staging_used = 0;
-        self.has_existing_dst = false;
     }
 
     #[inline]
@@ -2877,6 +2990,11 @@ impl CePtBatchState {
 /// keeps kernel stack frames tiny and zero heap allocations in the hot path).
 #[cfg(not(nv_rs_edu_guest))]
 static mut CE_PT_BATCH: CePtBatchState = CePtBatchState::EMPTY;
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn reset_ce_pt_batch_for_test() {
+    (*ptr::addr_of_mut!(CE_PT_BATCH)).reset();
+}
 
 /// Part A (`sysmem_large_pte`): `0x003a`, one line per sysmem external map with `gsp_debug`:
 /// a = PTE-write ns << 32 | memory handle, b = base VA, c = TLB-flush ns << 32 | 2 MiB leaves,
@@ -3292,8 +3410,9 @@ struct VidPtPool {
     hwm: u32,
     /// Cumulative sysmem fallback allocations when this GPU pool was full.
     fallbacks: u64,
-    /// `PT_POOL_WRITES` at the last drain of this pool's mapping by a `leaf_4k_sysmem` tree
-    /// (`pt_pool_sync_if_written`); it never exceeds `PT_POOL_WRITES`.
+    /// `PT_POOL_WRITES` at the last drain of this pool's mapping (`pt_pool_sync` or
+    /// `pt_pool_sync_if_written`, used by `leaf_4k_sysmem` trees and before CE PT batch submits);
+    /// it never exceeds `PT_POOL_WRITES`.
     flushed_at: u64,
     /// Pool I/O charged to this pool since its creation (diag 0x00a6 at retire).
     io_total: PtIoCounts,
@@ -3682,8 +3801,10 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     #[cfg(not(nv_rs_edu_guest))]
     if mode.is_enabled() && crate::ce_pt::enabled() {
         if let Some((test_fb, test_io)) = pt_pool_alloc_unzeroed(gpu_id, session) {
-            let _ = crate::ce_pt::init_for_pool(gpu_id, session, test_fb, test_io);
-            pt_pool_free(gpu_id, session, test_fb);
+            let init_res = crate::ce_pt::init_for_pool(gpu_id, session, test_fb, test_io);
+            if init_res != crate::ce_pt::InitOutcome::FailedUnconfirmed {
+                pt_pool_free(gpu_id, session, test_fb);
+            }
         }
     }
     pool_grant(session, mode)
@@ -3962,7 +4083,13 @@ pub extern "C" fn nv_rs_uvm_pt_pool_stats_read(
 /// Allocates a pool page WITHOUT BAR1 zeroing (`uvm_pt_ce_write=1`). Caller MUST overwrite
 /// all 4,096 bytes in VRAM before any PDE points at it. Caller holds `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
+#[cfg(test)]
+static TEST_PT_POOL_UNZEROED_ALLOCS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 fn pt_pool_alloc_unzeroed(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
+    #[cfg(test)]
+    TEST_PT_POOL_UNZEROED_ALLOCS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     let p = pt_pool_active(gpu_id, session)?;
     let Some(index) = p.pages.alloc() else {
         p.fallbacks = p.fallbacks.saturating_add(1);
@@ -4063,7 +4190,7 @@ fn pt_pool_in_use(gpu_id: u32, session: u64) -> u32 {
 #[inline(never)]
 unsafe fn pt_pool_retire(p: &mut VidPtPool, session_end: bool) {
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ce_pt::teardown_for_pool(p.gpu_id, p.session);
+    let _ = crate::ce_pt::teardown_for_pool(p.gpu_id, p.session);
     let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
     let mut dead_trees = 0u64;
     let mut abandoned = 0u64;
@@ -4397,7 +4524,10 @@ pub(crate) unsafe fn build_ce_pt_page_tree(
         return None;
     }
     let tree = &mut *ptr::addr_of_mut!(CE_PT_PAGE_TREES[slot]);
-    tree.destroy();
+    if tree.active {
+        // M1: never destroy a still-active or kept CE PT page tree.
+        return None;
+    }
     if !tree.init(0x705c_0000 | slot as u64, gpu_id, 0, PtVidmemMode::Off) {
         return None;
     }
@@ -4447,6 +4577,17 @@ pub(crate) unsafe fn abandon_ce_pt_page_tree(slot: usize) {
     if slot < crate::ce_pt::MAX_CE_PT_GPUS {
         (&mut *ptr::addr_of_mut!(CE_PT_PAGE_TREES[slot])).abandon();
     }
+}
+
+/// Entry point called by `uvm_node.c::nv_rs_uvm_ce_pt_abandon` under `nv_rs_rmapi_lock ->
+/// nv_rs_uvm_lock` when GSP-RM teardown could not verify GPU stop (M1).
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_ce_pt_abandon_locked(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ce_pt::abandon_tree_of_unstopped_gpu_locked(gpu_id);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7298,6 +7439,9 @@ mod tests {
     fn fake_pool_store(io: *mut c_void, off: u32, val: u64) {
         let addr = (io as usize).wrapping_add(off as usize);
         if fake_pool_holds(addr, 8) && off <= 4088 {
+            crate::ce_pt::test_hooks::record_order(
+                crate::ce_pt::test_hooks::OrderEvent::Bar1Write(val),
+            );
             unsafe { core::ptr::write_volatile(addr as *mut u64, val) };
             pt_io_log(addr, val, false);
         }
@@ -7356,6 +7500,9 @@ mod tests {
     pub(crate) fn test_pt_io_flush(io: *mut c_void) {
         if fake_pool_holds(io as usize, 8) {
             FAKE_POOL_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            crate::ce_pt::test_hooks::record_order(
+                crate::ce_pt::test_hooks::OrderEvent::PtPoolSync,
+            );
         }
     }
 
@@ -8068,6 +8215,8 @@ mod tests {
             REAL_PT_NEXT_PHYS.store(REAL_PT_PHYS_BASE, core::sync::atomic::Ordering::SeqCst);
             PT_IO_BAD_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = pt_io_log_stop();
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe { reset_ce_pt_batch_for_test() };
             REAL_PT_PAGES.store(true, core::sync::atomic::Ordering::SeqCst);
             Self { _lock: None }
         }
@@ -8077,6 +8226,8 @@ mod tests {
         /// Also fails the test when a pool run that the C helpers drop whole was made under the
         /// guard (`PT_IO_BAD_RUNS`), unless the test is failing already.
         fn drop(&mut self) {
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe { reset_ce_pt_batch_for_test() };
             REAL_PT_PAGES.store(false, core::sync::atomic::Ordering::SeqCst);
             PT_ALLOC_FAIL_AT.store(0, core::sync::atomic::Ordering::SeqCst);
             let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
@@ -12275,6 +12426,28 @@ pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, 
         assert_eq!(st, status::OK);
         assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 1);
         assert_eq!(crate::ce_pt::test_hooks::copy_count(), 8);
+        // M5: verify bit-exact GA100 MMU V2 PTE readback directly from VRAM leaf pages
+        for w in 0..8u64 {
+            let va = base_va + w * PAGE_2M;
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(va);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let pt_page = &tree.pages.as_slice()[pt];
+            for slot in [0usize, 17, 255, 511] {
+                let page_idx = w * 512 + slot as u64;
+                let want = tree.encode_pte_4k(
+                    0x3_0000_0000 + page_idx * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_MEMORY_TURING,
+                );
+                assert_eq!(pt_page.read64((slot as u32) * 8), want, "GA100 w={w} slot={slot}");
+            }
+        }
 
         // Bulk unmap through mmu_v2::unmap_range_break_before_make -> PageTableOps::zero_entries_4k
         assert_eq!(tree.unmap_range_opts(base_va, map_len, false), mmu_v2::UnmapResult::Ok);
@@ -12466,9 +12639,1476 @@ pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, 
             assert!(!crate::ce_pt::note_rc(FAKE_POOL_GPU, 7, 1, 31));
             assert!(crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
 
+            // L5: ROBUST_CHANNEL_FAST_PATH_ERROR is NOT a channel kill (matches ce_scrub::note_rc)
+            assert!(!crate::ce_pt::note_rc(
+                FAKE_POOL_GPU,
+                7,
+                pt_copy_engine_type(5),
+                nv_rs_core::gpu::gsp_cuda_mem_580::ROBUST_CHANNEL_FAST_PATH_ERROR,
+            ));
+            assert!(crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+
             // Internal CE PT channel RC on COPY5 (engine_type=14) MUST match & suppress user RC delivery
             assert!(crate::ce_pt::note_rc(FAKE_POOL_GPU, 7, pt_copy_engine_type(5), 31));
             assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
         }
+    }
+
+    /// H1 + L4 + M5c regression suite:
+    /// 1) Confirmed stop+free on doorbell refusal restores USERD GP_PUT, runs STOP_CHANNEL+rm_free,
+    ///    writes BAR1 fallback + pt_pool_sync strictly BEFORE linking PDE0 (kills M5c).
+    /// 2) Late completion during STOP_CHANNEL re-reads CE semaphore and skips BAR1 fallback cleanly.
+    /// 3) Unconfirmed stop/free on new-leaf map fails closed (returns INVALID_STATE, links ZERO PDE0s,
+    ///    quarantines VRAM pool pages out of VidPtPool so a second VA space never receives them and
+    ///    replaying the stale queued batch cannot corrupt active PTEs).
+    /// 4) Unconfirmed stop/free on unmap quarantines the emptied leaf out of VidPtPool across flush_tlb.
+    /// 5) Runtime watchdog tolerates GP_GET progress before timing out cleanly once stalled.
+    #[test]
+    fn ce_pt_h1_fail_closed_late_complete_and_quarantine() {
+        use crate::ce_pt::test_hooks::{self as th, OrderEvent};
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+
+        // 1) Refused doorbell with confirmed STOP_CHANNEL + rm_free -> restores GP_PUT, syncs before PDE0
+        {
+            let ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_mode(2); // doorbell refused
+            th::set_sim_stop_free_ok(true, true);
+            th::start_order_trace();
+
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9101, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let mut ptes = [0u64; 128];
+            for (i, slot) in ptes.iter_mut().enumerate() {
+                *slot = tree.encode_pte_4k(
+                    0x6_1000_0000 + (i as u64) * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                );
+            }
+            assert!(tree.write_pte_4k_batch(0x3_1000_0000, &ptes));
+            let trace = th::stop_order_trace();
+
+            assert_eq!(ce.userd_gp_put(), 0);
+            assert_eq!(th::stop_calls(), 1);
+            assert_eq!(th::free_calls(), 1);
+            assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+
+            // M5c: fallback BAR1 writes -> PtPoolSync -> Pde0Write
+            let idx_db = trace.iter().position(|e| matches!(e, OrderEvent::Doorbell(_))).unwrap();
+            let idx_pde0 = trace.iter().position(|e| matches!(e, OrderEvent::Pde0Write(_))).unwrap();
+            let last_bar1_before_pde0 = trace[idx_db..idx_pde0]
+                .iter()
+                .rposition(|e| matches!(e, OrderEvent::Bar1Write(v) if *v == ptes[127]))
+                .map(|r| idx_db + r)
+                .expect("fallback BAR1 writes before PDE0");
+            let sync_after_fb = trace[idx_db..idx_pde0]
+                .iter()
+                .rposition(|e| matches!(e, OrderEvent::PtPoolSync))
+                .map(|r| idx_db + r)
+                .expect("M5c: PtPoolSync must run after BAR1 fallback before PDE0 link");
+            assert!(sync_after_fb > last_bar1_before_pde0 && sync_after_fb < idx_pde0);
+            tree.destroy();
+        }
+
+        // 2) Late completion during STOP_CHANNEL: CE_SEMA reaches ticket -> Done, zero BAR1 fallback
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_mode(3);
+            th::set_timeout_ns(1_000);
+            th::set_sim_stop_free_ok(true, true);
+            th::set_sim_late_complete_on_stop(true);
+            th::start_order_trace();
+
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9102, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let mut ptes = [0u64; 128];
+            for (i, slot) in ptes.iter_mut().enumerate() {
+                *slot = tree.encode_pte_4k(
+                    0x6_2000_0000 + (i as u64) * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                );
+            }
+            assert!(tree.write_pte_4k_batch(0x3_2000_0000, &ptes));
+            let trace = th::stop_order_trace();
+            assert_eq!(th::stop_calls(), 1);
+            assert_eq!(th::copy_count(), 1);
+            let idx_db = trace.iter().position(|e| matches!(e, OrderEvent::Doorbell(_))).unwrap();
+            let idx_pde0 = trace.iter().position(|e| matches!(e, OrderEvent::Pde0Write(_))).unwrap();
+            let body_bar1 = trace[idx_db..idx_pde0]
+                .iter()
+                .filter(|e| matches!(e, OrderEvent::Bar1Write(v) if *v == ptes[0]))
+                .count();
+            assert_eq!(body_bar1, 0, "late completion must not rewrite PTEs over BAR1");
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x3_2000_0000);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            assert_eq!(tree.pages.as_slice()[pt].read64(0), ptes[0]);
+            assert_eq!(tree.pages.as_slice()[pt].read64(127 * 8), ptes[127]);
+            tree.destroy();
+        }
+
+        // 3) Unconfirmed stop/free on new-leaf map -> fail closed, quarantine pages, safe against replay
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_mode(3);
+            th::set_timeout_ns(1_000);
+            th::set_sim_stop_free_ok(false, false);
+
+            let in_use_before = pt_pool_in_use(FAKE_POOL_GPU, FAKE_POOL_SESSION);
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9103, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let mut stats = SysmemMapStats::default();
+            let st = tree.map_sysmem_windows(
+                0x3_3000_0000,
+                2 * PAGE_2M,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                false,
+                false,
+                |first, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = 0x6_3000_0000 + (first + i as u64) * PAGE_4K;
+                    }
+                    true
+                },
+                &mut stats,
+            );
+            assert_eq!(st, status::INVALID_STATE, "unconfirmed stop must fail the map");
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x3_3000_0000);
+            if let Some(p3) = tree.find_pde3(i4) {
+                if let Some(p2) = tree.find_child(p3, i3, PT_LEVEL_PDE2) {
+                    if let Some(p1) = tree.find_child(p2, i2, PT_LEVEL_PDE1) {
+                        if let Some(p0) = tree.find_child(p1, i1, PT_LEVEL_PDE0) {
+                            assert!(tree.find_child(p0, i0, PT_LEVEL_PTE_4K).is_none());
+                        }
+                    }
+                }
+            }
+            tree.destroy();
+            let in_use_after_destroy = pt_pool_in_use(FAKE_POOL_GPU, FAKE_POOL_SESSION);
+            assert_eq!(in_use_after_destroy, in_use_before + 2);
+
+            let mut tree2 = SysmemPageTree::new();
+            assert!(tree2.init(0x9104, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree2.mmu_v3 = true;
+            let mut stats2 = SysmemMapStats::default();
+            let st2 = tree2.map_sysmem_windows(
+                0x3_3000_0000,
+                PAGE_2M,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                false,
+                false,
+                |first, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = 0x8_8000_0000 + (first + i as u64) * PAGE_4K;
+                    }
+                    true
+                },
+                &mut stats2,
+            );
+            assert_eq!(st2, status::OK);
+            let want2 = tree2.encode_pte_4k(
+                0x8_8000_0000,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            );
+            assert!(unsafe { th::replay_pending_batch_now() });
+            let (i4, i3, i2, i1, i0, _) = tree2.va_indices(0x3_3000_0000);
+            let p3 = tree2.find_pde3(i4).unwrap();
+            let p2 = tree2.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree2.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree2.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt2 = tree2.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            assert_eq!(
+                tree2.pages.as_slice()[pt2].read64(0),
+                want2,
+                "H1: late replay of quarantined batch must never touch another VA space"
+            );
+            tree2.destroy();
+        }
+
+        // 4) Unconfirmed stop/free on existing-leaf unmap -> leaf stays quarantined across flush_tlb
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            let in_use_base = pt_pool_in_use(FAKE_POOL_GPU, FAKE_POOL_SESSION);
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9105, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let mut ptes = [0u64; 512];
+            for (i, slot) in ptes.iter_mut().enumerate() {
+                *slot = tree.encode_pte_4k(
+                    0x6_4000_0000 + (i as u64) * PAGE_4K,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v3::PTE_KIND_GENERIC_MEMORY,
+                );
+            }
+            assert!(tree.write_pte_4k_batch(0x3_4000_0000, &ptes));
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x3_4000_0000);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let quarantined_phys = tree.pages.as_slice()[pt].phys.get();
+
+            th::set_sim_mode(3);
+            th::set_timeout_ns(1_000);
+            th::set_sim_stop_free_ok(false, false);
+            tree.unmap_range(0x3_4000_0000, PAGE_2M);
+            tree.flush_tlb();
+            tree.destroy();
+
+            assert_eq!(pt_pool_in_use(FAKE_POOL_GPU, FAKE_POOL_SESSION), in_use_base + 1);
+            let (next_fb, _) = pt_pool_alloc_unzeroed(FAKE_POOL_GPU, FAKE_POOL_SESSION).unwrap();
+            assert_ne!(next_fb, quarantined_phys);
+            pt_pool_free(FAKE_POOL_GPU, FAKE_POOL_SESSION, next_fb);
+        }
+
+        // 5) Runtime watchdog tolerates GP_GET progress before declaring timeout once stalled
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_mode(3);
+            th::set_timeout_ns(5_000);
+            th::set_sim_progress_polls(3);
+            th::set_sim_stop_free_ok(true, true);
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9106, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let ptes = [0x9001u64; 64];
+            assert!(tree.write_pte_4k_batch(0x3_5000_0000, &ptes));
+            assert_eq!(th::stop_calls(), 1);
+            assert_eq!(th::free_calls(), 1);
+            tree.destroy();
+        }
+    }
+
+    /// M2: stepped simulated CE completes AFTER poll 3 (releasing HOST_SEMA at poll 1 BEFORE
+    /// copying, verifying staging snapshot immutability on poll 3, then executing copy and
+    /// releasing CE_SEMA). Asserts exact monotonic order:
+    /// Doorbell -> HostSema -> CopyDone -> CeSema -> CeSemaObserved -> Pde0Write -> PtPoolSync -> FlushTlb.
+    /// Kills mutations M1b, M2a, M2b.
+    #[test]
+    fn ce_pt_m2_strict_ordering_and_staging_immutability() {
+        use crate::ce_pt::test_hooks::{self as th, OrderEvent};
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        let _ce = th::FakeCePtGuard::install(
+            FAKE_POOL_GPU,
+            FAKE_POOL_SESSION,
+            CePtChipProfile::gb202(),
+            FAKE_POOL_FB_BASE,
+            pool.buf,
+            pt_pool::PT_POOL_BYTES,
+        );
+
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(0x9201, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+        tree.mmu_v3 = true;
+
+        th::start_order_trace();
+        let mut ptes = [0u64; 512];
+        for (i, slot) in ptes.iter_mut().enumerate() {
+            *slot = tree.encode_pte_4k(
+                0x2_5000_0000 + (i as u64) * PAGE_4K,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v3::PTE_KIND_GENERIC_MEMORY,
+            );
+        }
+        assert!(tree.write_pte_4k_batch(0x1_8000_0000, &ptes));
+        tree.flush_tlb();
+        let trace = th::stop_order_trace();
+
+        let pos = |pred: fn(&OrderEvent) -> bool, name: &str| -> usize {
+            trace.iter().position(pred).unwrap_or_else(|| panic!("missing {name} in {trace:?}"))
+        };
+        let i_db = pos(|e| matches!(e, OrderEvent::Doorbell(1)), "Doorbell(1)");
+        let i_host = pos(|e| matches!(e, OrderEvent::HostSema(1)), "HostSema(1)");
+        let i_copy = pos(|e| matches!(e, OrderEvent::CopyDone(1)), "CopyDone(1)");
+        let i_ce = pos(|e| matches!(e, OrderEvent::CeSema(1)), "CeSema(1)");
+        let i_obs = pos(|e| matches!(e, OrderEvent::CeSemaObserved(1)), "CeSemaObserved(1)");
+        let i_pde0 = pos(|e| matches!(e, OrderEvent::Pde0Write(_)), "Pde0Write");
+        let i_tlb = pos(|e| matches!(e, OrderEvent::FlushTlb(..)), "FlushTlb");
+        let i_sync_after_pde0 = trace[i_pde0..i_tlb]
+            .iter()
+            .position(|e| matches!(e, OrderEvent::PtPoolSync))
+            .map(|r| i_pde0 + r)
+            .expect("M2a: PtPoolSync must precede FlushTlb");
+
+        assert!(i_db < i_host, "Doorbell before HostSema");
+        assert!(i_host < i_copy, "HostSema before CopyDone (kills M1b)");
+        assert!(i_copy < i_ce, "CopyDone before CeSema");
+        assert!(i_ce < i_obs, "CeSema before CeSemaObserved (kills M1b)");
+        assert!(i_obs < i_pde0, "CeSemaObserved before Pde0Write (kills M2b)");
+        assert!(i_pde0 < i_sync_after_pde0, "Pde0Write before sync_pt_writes");
+        assert!(i_sync_after_pde0 < i_tlb, "sync_pt_writes before FlushTlb (kills M2a)");
+
+        let (i4, i3, i2, i1, i0, _) = tree.va_indices(0x1_8000_0000);
+        let p3 = tree.find_pde3(i4).unwrap();
+        let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+        let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+        let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+        let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+        assert_eq!(tree.pages.as_slice()[pt].read64(0), ptes[0]);
+        assert_eq!(tree.pages.as_slice()[pt].read64(511 * 8), ptes[511]);
+        tree.destroy();
+    }
+
+    /// M3: pins default-off (`uvm_pt_ce_write=N`) identity at `pt_pool_ensure` (zero slot claimed,
+    /// zero `pt_pool_alloc_unzeroed`, zero `forward_escape`, zero CE PT diag `0x00a8..=0x00aa`,
+    /// zero doorbells, `staging_buffer == None`), plus a positive twin at `PARAM_ENABLED=true`.
+    /// Kills mutation M9a.
+    #[test]
+    fn ce_pt_m3_default_off_pool_creation_and_positive_twin() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static ESCAPES: AtomicU64 = AtomicU64::new(0);
+        fn count_escape(
+            _gpu_id: u32,
+            _escape: u32,
+            _top: &mut [u8],
+            _params: &mut [u8],
+        ) -> Option<nv_rs_abi::NvStatus> {
+            ESCAPES.fetch_add(1, Ordering::SeqCst);
+            Some(status::NOT_SUPPORTED)
+        }
+
+        // Negative arm: default PARAM_ENABLED=false
+        {
+            let _g = RealPtGuard::start();
+            let _env = FakeGpuEnv::start(1, 0);
+            crate::ce_pt::test_hooks::clear_all_for_test(ENV_GPU);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::reset_stats();
+            TEST_PT_POOL_UNZEROED_ALLOCS.store(0, Ordering::SeqCst);
+            ESCAPES.store(0, Ordering::SeqCst);
+            crate::gsp_bringup::test_set_forward_escape_hook(Some(count_escape));
+            rmapi_node::test_trace::clear_diags();
+
+            let got = unsafe { pt_pool_ensure(ENV_GPU) };
+            crate::gsp_bringup::test_set_forward_escape_hook(None);
+            assert_eq!(got, (ENV_SESSION, PtVidmemMode::VidmemVolatile));
+            assert_eq!(TEST_PT_POOL_UNZEROED_ALLOCS.load(Ordering::SeqCst), 0, "M9a: unzeroed alloc at N");
+            assert!(!crate::ce_pt::test_hooks::slot_exists(ENV_GPU), "M9a: slot claimed at N");
+            assert_eq!(ESCAPES.load(Ordering::SeqCst), 0, "M9a: forward_escape called at N");
+            assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 0);
+            assert!(unsafe { crate::ce_pt::staging_buffer(ENV_GPU, ENV_SESSION).is_none() });
+            let diags = rmapi_node::test_trace::take_diags();
+            assert!(
+                !diags.iter().any(|d| matches!(d.0, 0x00a8..=0x00aa)),
+                "M9a: CE PT diag emitted at N: {diags:?}"
+            );
+        }
+
+        // Positive twin: PARAM_ENABLED=true enters pt_pool_alloc_unzeroed + init_for_pool + 0x00a8 diag
+        {
+            let _g = RealPtGuard::start();
+            let _env = FakeGpuEnv::start(1, 0);
+            crate::ce_pt::test_hooks::clear_all_for_test(ENV_GPU);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+            TEST_PT_POOL_UNZEROED_ALLOCS.store(0, Ordering::SeqCst);
+            rmapi_node::test_trace::clear_diags();
+
+            let got = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got, (ENV_SESSION, PtVidmemMode::VidmemVolatile));
+            assert_eq!(TEST_PT_POOL_UNZEROED_ALLOCS.load(Ordering::SeqCst), 1);
+            assert!(crate::ce_pt::test_hooks::slot_exists(ENV_GPU));
+            let diags = rmapi_node::test_trace::take_diags();
+            assert!(diags.iter().any(|d| d.0 == 0x00a8), "expected 0x00a8 init diag at Y");
+
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::clear_all_for_test(ENV_GPU);
+        }
+    }
+
+    /// M4 + L2 + L3 + M1: drives the REAL `ce_pt::init_for_pool` -> `setup_inner` -> 2-batch
+    /// `run_selftest` and `teardown_for_pool` -> `destroy_channel` through
+    /// `gsp_bringup::test_set_forward_escape_hook` for BOTH GA100 and GB202.
+    #[test]
+    fn ce_pt_m4_m1_l2_l3_real_init_selftest_and_fatal_teardown() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use nv_rs_core::gpu::ce_pt_channel as pt;
+        use nv_rs_core::gpu::ce_scrub_channel as scrub;
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        use nv_rs_core::gpu::gsp_cuda_mem_580::{
+            ctrl_cmd, NV_VASPACE_ALLOC_PARAMS_BYTES, SET_PAGE_DIR_CTRL_BYTES,
+            TSG_PROMOTE_FAULT_BUF_BYTES,
+        };
+        use std::sync::Mutex;
+
+        static RPCS: Mutex<std::vec::Vec<(u32, u32, usize)>> = Mutex::new(std::vec::Vec::new());
+        static IS_GB202: AtomicBool = AtomicBool::new(false);
+        static FAIL_RM_FREE: AtomicBool = AtomicBool::new(false);
+
+        fn mock_escape(
+            gpu_id: u32,
+            escape: u32,
+            top: &mut [u8],
+            params: &mut [u8],
+        ) -> Option<nv_rs_abi::NvStatus> {
+            let key = match escape {
+                0x2b => u32::from_le_bytes(top[0x0c..0x10].try_into().unwrap()),
+                0x2a => u32::from_le_bytes(top[0x08..0x0c].try_into().unwrap()),
+                0x27 => u32::from_le_bytes(top[0x0c..0x10].try_into().unwrap()),
+                0x29 => u32::from_le_bytes(top[0x08..0x0c].try_into().unwrap()),
+                _ => 0,
+            };
+            RPCS.lock().unwrap().push((escape, key, params.len()));
+            let gb = IS_GB202.load(Ordering::SeqCst);
+            if escape == 0x29 && FAIL_RM_FREE.load(Ordering::SeqCst) {
+                return Some(status::INVALID_STATE);
+            }
+            if escape == 0x2a {
+                if key == scrub::CMD_CE_GET_ALL_CAPS || key == nv_rs_core::rmapi::gsp_route::CMD_CE_GET_ALL_PHYSICAL_CAPS {
+                    params.fill(0);
+                    if gb {
+                        let present: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5);
+                        params[128..136].copy_from_slice(&present.to_le_bytes());
+                        params[0] = scrub::CE_CAPS_GRCE;
+                        params[2] = scrub::CE_CAPS_GRCE;
+                        params[8] = 0x04;
+                        params[10] = 0x04;
+                    } else {
+                        let present: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
+                        params[128..136].copy_from_slice(&present.to_le_bytes());
+                        params[0] = scrub::CE_CAPS_GRCE;
+                        params[2] = scrub::CE_CAPS_GRCE;
+                        params[4] = 0x04;
+                        params[6] = 0x04;
+                    }
+                } else if key == scrub::CMD_CE_GET_CE_PCE_MASK {
+                    let eng = u32::from_le_bytes(params[0..4].try_into().unwrap());
+                    let ce = eng.saturating_sub(scrub::NV2080_ENGINE_TYPE_COPY0);
+                    let mask: u32 = if gb {
+                        match ce {
+                            4 => 0x03,
+                            5 => 0x0c,
+                            _ => 0,
+                        }
+                    } else {
+                        match ce {
+                            2 => 0x01,
+                            3 => 0x02,
+                            _ => 0,
+                        }
+                    };
+                    params[4..8].copy_from_slice(&mask.to_le_bytes());
+                } else if key == ctrl_cmd::GPFIFO_GET_WORK_SUBMIT_TOKEN {
+                    let tok = if gb {
+                        let rl = if crate::ce_scrub::active_pce_and_ce_masks(gpu_id).0 == 0x0c {
+                            0x0du32
+                        } else {
+                            0x0eu32
+                        };
+                        pt::GB202_DOORBELL_TOKEN_BIT30 | (rl << 16) | 5
+                    } else {
+                        (5u32 << 16) | 9
+                    };
+                    params[0..4].copy_from_slice(&tok.to_le_bytes());
+                }
+            }
+            Some(nv_rs_abi::NvStatus::OK)
+        }
+
+        const GPU_GA: u32 = 0x00fe_7101;
+        const GPU_GB: u32 = 0x00fe_7102;
+        const SESS: u64 = 0x7100;
+        const GB202_BOOT42: u32 = 0x1b2a_1000;
+
+        // 1) GA100 full init_for_pool + 2-batch self-test + exact RM param size assertions
+        {
+            let _g = RealPtGuard::start();
+            let pool = FakePool::install();
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            crate::ce_pt::test_hooks::enable_mock_dma(FAKE_POOL_FB_BASE, pool.buf, pt_pool::PT_POOL_BYTES);
+            crate::ce_pt::test_hooks::reset_stats();
+            IS_GB202.store(false, Ordering::SeqCst);
+            FAIL_RM_FREE.store(false, Ordering::SeqCst);
+            RPCS.lock().unwrap().clear();
+
+            let (ss, pci) = crate::gsp_bringup::tests::test_install_fake_session_full(
+                GPU_GA,
+                SESS,
+                GspFirmwareChipFamily::Ga100,
+                ArchFamily::Ampere,
+                0,
+                &[],
+            );
+            unsafe {
+                rmapi_node::test_set_gpu_mmu_v3_override(Some(false));
+                rmapi_node::test_setup_ce_pt_gpu_meta(
+                    GPU_GA,
+                    0x2000,
+                    0,
+                    &[(2, 0x01), (3, 0x02)],
+                    &[(11, 4), (12, 5)],
+                );
+                crate::gsp_bringup::test_set_forward_escape_hook(Some(mock_escape));
+            }
+
+            let test_io = pool.buf as *mut c_void;
+            let res = unsafe { crate::ce_pt::init_for_pool(GPU_GA, SESS, FAKE_POOL_FB_BASE, test_io) };
+            assert_eq!(res, crate::ce_pt::InitOutcome::Ready, "GA100 real init_for_pool must pass");
+            assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 2, "2-batch self-test");
+            assert_eq!(crate::ce_pt::test_hooks::copy_count(), 3, "2 ops batch1 + 1 op batch2");
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GA), Some((3, 0x02)));
+            for q in [0u32, 64, 320, 448, 511] {
+                assert_eq!(test_pt_io_read64(test_io, q * 8), 0);
+            }
+            let rpcs = RPCS.lock().unwrap().clone();
+            assert!(rpcs.contains(&(0x2b, scrub::NV01_ROOT, 0)));
+            assert!(rpcs.contains(&(0x2b, scrub::NV01_DEVICE_0, 0x38)));
+            assert!(rpcs.contains(&(0x2b, scrub::NV20_SUBDEVICE_0, 4)));
+            assert!(rpcs.contains(&(0x2a, scrub::CMD_CE_GET_ALL_CAPS, 136)));
+            assert!(rpcs.contains(&(0x2a, scrub::CMD_CE_GET_CE_PCE_MASK, 8)));
+            assert!(rpcs.contains(&(0x2b, scrub::FERMI_VASPACE_A, NV_VASPACE_ALLOC_PARAMS_BYTES)));
+            assert!(rpcs.contains(&(0x2a, ctrl_cmd::DMA_SET_PAGE_DIRECTORY, SET_PAGE_DIR_CTRL_BYTES)));
+            assert!(rpcs.contains(&(0x2b, scrub::KEPLER_CHANNEL_GROUP_A, 0x14)));
+            assert!(rpcs.contains(&(0x2a, ctrl_cmd::TSG_PROMOTE_FAULT_METHOD_BUFFERS, TSG_PROMOTE_FAULT_BUF_BYTES)));
+            assert!(rpcs.contains(&(0x2b, scrub::AMPERE_CHANNEL_GPFIFO_A, 0x170)));
+            assert!(rpcs.contains(&(0x2b, scrub::AMPERE_DMA_COPY_A, 8)));
+            assert!(rpcs.contains(&(0x2a, scrub::CMD_GPFIFO_SCHEDULE, 3)));
+            assert!(rpcs.contains(&(0x2a, ctrl_cmd::GPFIFO_GET_WORK_SUBMIT_TOKEN, 4)));
+
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GA, SESS) });
+            assert_eq!(crate::ce_pt::test_hooks::mock_dma_live_count(), 0);
+
+            crate::gsp_bringup::test_set_forward_escape_hook(None);
+            rmapi_node::test_set_gpu_mmu_v3_override(None);
+            unsafe { rmapi_node::test_setup_ce_pt_gpu_meta(0, 0, 0, &[], &[]) };
+            crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss, pci);
+            assert_eq!(crate::ce_pt::test_hooks::disable_and_free_mock_dma(), 0);
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        }
+
+        // 2) GB202 full init_for_pool + L3 disjoint PCE + M4 fault injection + L2 unconfirmed + M1 fatal teardown
+        {
+            let _g = RealPtGuard::start();
+            let pool = FakePool::install();
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            crate::ce_pt::test_hooks::enable_mock_dma(FAKE_POOL_FB_BASE, pool.buf, pt_pool::PT_POOL_BYTES);
+            IS_GB202.store(true, Ordering::SeqCst);
+            FAIL_RM_FREE.store(false, Ordering::SeqCst);
+
+            let (ss, pci) = crate::gsp_bringup::tests::test_install_fake_session_full(
+                GPU_GB,
+                SESS,
+                GspFirmwareChipFamily::Gb20x,
+                ArchFamily::Blackwell2,
+                GB202_BOOT42,
+                &[],
+            );
+            unsafe {
+                rmapi_node::test_set_gpu_mmu_v3_override(Some(true));
+                rmapi_node::test_setup_ce_pt_gpu_meta(
+                    GPU_GB,
+                    0x2000,
+                    0xce,
+                    &[(4, 0x03), (5, 0x0c)],
+                    &[(13, 0x0d), (14, 0x0e)],
+                );
+                crate::gsp_bringup::test_set_forward_escape_hook(Some(mock_escape));
+            }
+            let test_io = pool.buf as *mut c_void;
+
+            // M4 self-test fault injection (kills M7a & M7b)
+            for fault in [1u32, 2, 3] {
+                crate::ce_pt::test_hooks::set_sim_mode(1);
+                crate::ce_pt::test_hooks::reset_stats();
+                crate::ce_pt::test_hooks::set_sim_selftest_fault(fault);
+                let res = unsafe { crate::ce_pt::init_for_pool(GPU_GB, SESS, FAKE_POOL_FB_BASE, test_io) };
+                assert_eq!(res, crate::ce_pt::InitOutcome::FailedConfirmed, "fault={fault} must fail confirmed");
+                assert_eq!(crate::ce_pt::test_hooks::doorbell_count(), 1, "fault={fault} must reach selftest batch 1");
+                assert_eq!(test_pt_io_read64(test_io, 0), 0);
+                assert_eq!(crate::ce_pt::test_hooks::mock_dma_live_count(), 0);
+                crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB);
+            }
+
+            // L2: self-test failure + unconfirmed rm_free -> FailedUnconfirmed, test_io NOT zeroed, bit 0 clear
+            FAIL_RM_FREE.store(true, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            crate::ce_pt::test_hooks::set_sim_selftest_fault(3);
+            let res_unc = unsafe { crate::ce_pt::init_for_pool(GPU_GB, SESS, FAKE_POOL_FB_BASE, test_io) };
+            assert_eq!(res_unc, crate::ce_pt::InitOutcome::FailedUnconfirmed);
+            assert_ne!(test_pt_io_read64(test_io, 0), 0, "L2: unconfirmed fail must not zero test_io");
+            for q in 0..512u32 {
+                assert_eq!(
+                    test_pt_io_read64(test_io, q * 8) & 1,
+                    0,
+                    "L2: self-test qword {q} must have bit 0 (PTE VALID) clear"
+                );
+            }
+            assert!(crate::ce_pt::test_hooks::tree_kept(GPU_GB));
+            assert!(unsafe { build_ce_pt_page_tree(0, GPU_GB, pt::CE_PT_VA_BASE, 0x10000, pt::CE_PT_RING_BYTES).is_none() });
+
+            // Clean up L2 state before testing L3 + M1 fatal teardown
+            FAIL_RM_FREE.store(false, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB);
+            let _ = crate::ce_pt::test_hooks::disable_and_free_mock_dma();
+            crate::ce_pt::test_hooks::enable_mock_dma(FAKE_POOL_FB_BASE, pool.buf, pt_pool::PT_POOL_BYTES);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            crate::ce_pt::test_hooks::reset_stats();
+
+            // L3: scrubber holds COPY5 (pce_mask 0x0c) -> GB202 CE PT writer MUST pick disjoint COPY4 (0x03)
+            crate::ce_scrub::test_set_active_masks(0, GPU_GB, 0x0c, 1 << 5);
+            RPCS.lock().unwrap().clear();
+            let res_gb = unsafe { crate::ce_pt::init_for_pool(GPU_GB, SESS, FAKE_POOL_FB_BASE, test_io) };
+            assert_eq!(res_gb, crate::ce_pt::InitOutcome::Ready);
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB), Some((4, 0x03)), "L3: must pick disjoint COPY4");
+            let rpcs = RPCS.lock().unwrap().clone();
+            assert!(rpcs.contains(&(0x2a, nv_rs_core::rmapi::gsp_route::CMD_CE_GET_ALL_PHYSICAL_CAPS, 136)));
+            assert!(rpcs.contains(&(0x2b, pt::BLACKWELL_CHANNEL_GPFIFO_B, 0x170)));
+            assert!(rpcs.contains(&(0x2b, pt::BLACKWELL_DMA_COPY_B, 8)));
+
+            // M1: mark session FATAL -> teardown_for_pool MUST send 0 RM escapes, return false,
+            // keep tree + DMA + RC mailbox armed
+            crate::gsp_bringup::tests::test_set_session_fatal(ss, true);
+            RPCS.lock().unwrap().clear();
+            let confirmed = unsafe { crate::ce_pt::teardown_for_pool(GPU_GB, SESS) };
+            assert!(!confirmed, "M1: fatal-session teardown must report unconfirmed");
+            assert!(RPCS.lock().unwrap().is_empty(), "M1: 0 RM escapes on fatal teardown");
+            assert!(crate::ce_pt::test_hooks::tree_kept(GPU_GB), "M1: page tree must be kept");
+            assert!(crate::ce_pt::test_hooks::tree_live(GPU_GB));
+            assert!(crate::ce_pt::test_hooks::rc_armed(GPU_GB), "M1: RC mailbox must stay armed");
+            assert_eq!(crate::ce_pt::test_hooks::mock_dma_live_count(), 5, "M1: session DMA kept");
+            assert!(unsafe { ce_pt_page_tree_root(0).is_some() });
+
+            // M1: abandon_tree_of_unstopped_gpu (gsp_end_session path) abandons kept tree with 0 frees
+            let rec = rmapi_node::test_trace::TraceRecording::start_locked();
+            unsafe { crate::ce_pt::abandon_tree_of_unstopped_gpu(GPU_GB) };
+            let freed_pt_pages = rec
+                .take()
+                .iter()
+                .filter(|e| matches!(e, rmapi_node::test_trace::TraceEvent::FreePtPage(_)))
+                .count();
+            assert_eq!(freed_pt_pages, 0, "M1: abandon must NOT free any sysmem PT page");
+            assert!(unsafe { ce_pt_page_tree_root(0).is_none() });
+            assert!(!crate::ce_pt::test_hooks::tree_live(GPU_GB));
+
+            crate::ce_scrub::test_set_active_masks(0, 0, 0, 0);
+            crate::gsp_bringup::test_set_forward_escape_hook(None);
+            rmapi_node::test_set_gpu_mmu_v3_override(None);
+            unsafe { rmapi_node::test_setup_ce_pt_gpu_meta(0, 0, 0, &[], &[]) };
+            crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss, pci);
+            let _ = crate::ce_pt::test_hooks::disable_and_free_mock_dma();
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+            crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// M5: closes ALL hot-path coverage gaps at `uvm_pt_ce_write=Y`:
+    /// 1) Existing-leaf rewrite of 2 already-linked leaves in ONE batch with a prior posted BAR1
+    ///    write -> verifies distinct staging offsets (kills M3b) and BAR1 drain before CE doorbell (kills M13).
+    /// 2) Partial non-zero-start 4K unmaps (start=100, count=128) + 63-PTE BAR1 unmap (kills M4c, M6c)
+    ///    on BOTH GB202 (MMU V3) and GA100 (MMU V2).
+    /// 3) Bulk unmap BAR1 fallback on both doorbell refusal (SIM_MODE=2) and timeout (SIM_MODE=3) (kills M5b).
+    /// 4) Real mid-wait RC hit inside poll loop (SIM_MODE=4 -> diag reason == RC_HIT) (kills M10).
+    #[test]
+    fn ce_pt_m5_existing_leaf_rewrite_partial_unmap_fallback_and_rc() {
+        use crate::ce_pt::test_hooks::{self as th, OrderEvent};
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+
+        // 1) Existing-leaf rewrite of 2 linked leaves in ONE batch (kills M3b & M13)
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9501, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let va0 = 0x5_0000_0000u64;
+            let va1 = 0x5_0020_0000u64;
+            let sentinel0 = tree.encode_pte_4k(0x9_0000_0000, false, Protection::ReadWriteAtomic, false, 0);
+            let sentinel1 = tree.encode_pte_4k(0x9_0010_0000, false, Protection::ReadWriteAtomic, false, 0);
+            assert!(tree.write_pte_4k(va0 + 511 * PAGE_4K, sentinel0));
+            assert!(tree.write_pte_4k(va1 + 511 * PAGE_4K, sentinel1));
+
+            let mut ptes0 = [0u64; 128];
+            let mut ptes1 = [0u64; 128];
+            for i in 0..128usize {
+                ptes0[i] = tree.encode_pte_4k(0x9_1000_0000 + (i as u64) * PAGE_4K, false, Protection::ReadWriteAtomic, false, 0);
+                ptes1[i] = tree.encode_pte_4k(0x9_2000_0000 + (i as u64) * PAGE_4K, false, Protection::ReadWriteAtomic, false, 0);
+            }
+            th::start_order_trace();
+            assert!(tree.write_pte_4k(va0 + 510 * PAGE_4K, sentinel0));
+            assert!(tree.write_pte_4k_batch_inner(va0, &ptes0, true));
+            assert!(tree.write_pte_4k_batch_inner(va1, &ptes1, true));
+            assert!(tree.flush_ce_pt_batch());
+            let trace = th::stop_order_trace();
+
+            assert_eq!(th::doorbell_count(), 1, "both existing-leaf ops in ONE doorbell");
+            assert_eq!(th::copy_count(), 2);
+            let i_bar1 = trace.iter().position(|e| matches!(e, OrderEvent::Bar1Write(v) if *v == sentinel0)).unwrap();
+            let i_db = trace.iter().position(|e| matches!(e, OrderEvent::Doorbell(1))).unwrap();
+            assert!(
+                trace[i_bar1..i_db].iter().any(|e| matches!(e, OrderEvent::PtPoolSync)),
+                "M13: BAR1 drain must run before CE doorbell on existing leaves"
+            );
+            for (va, want) in [(va0, &ptes0), (va1, &ptes1)] {
+                let (i4, i3, i2, i1, i0, _) = tree.va_indices(va);
+                let p3 = tree.find_pde3(i4).unwrap();
+                let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+                let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+                let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+                let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+                let page = &tree.pages.as_slice()[pt];
+                assert_eq!(page.read64(0), want[0]);
+                assert_eq!(page.read64(127 * 8), want[127]);
+            }
+            tree.destroy();
+        }
+
+        // 2) Partial non-zero-start 4K unmaps + 63-PTE BAR1 unmap on BOTH GB202 and GA100 (kills M4c, M6c)
+        for (is_gb, profile) in [(true, CePtChipProfile::gb202()), (false, CePtChipProfile::ga100())] {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                profile,
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9502 + u64::from(is_gb), FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = is_gb;
+            let base = 0x5_1000_0000u64;
+            let mut ptes = [0u64; 512];
+            for (i, slot) in ptes.iter_mut().enumerate() {
+                *slot = tree.encode_pte_4k(0x9_3000_0000 + (i as u64) * PAGE_4K, false, Protection::ReadWriteAtomic, false, 0);
+            }
+            assert!(tree.write_pte_4k_batch(base, &ptes));
+            let db_after_map = th::doorbell_count();
+
+            tree.unmap_range(base + 100 * PAGE_4K, 128 * PAGE_4K);
+            assert_eq!(th::doorbell_count(), db_after_map + 1);
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(base);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let page = &tree.pages.as_slice()[pt];
+            assert_eq!(page.read64(0), ptes[0], "slot 0 before unmap start must stay live");
+            assert_eq!(page.read64(99 * 8), ptes[99], "slot 99 before unmap start must stay live");
+            assert_eq!(page.read64(100 * 8), 0, "slot 100 must be zeroed");
+            assert_eq!(page.read64(227 * 8), 0, "slot 227 must be zeroed");
+            assert_eq!(page.read64(228 * 8), ptes[228], "slot 228 after unmap end must stay live");
+
+            let db_before_63 = th::doorbell_count();
+            tree.unmap_range(base + 228 * PAGE_4K, 63 * PAGE_4K);
+            assert_eq!(th::doorbell_count(), db_before_63, "M6c: 63-PTE unmap must stay on BAR1");
+            let page = &tree.pages.as_slice()[pt];
+            assert_eq!(page.read64(228 * 8), 0);
+            assert_eq!(page.read64(290 * 8), 0);
+            assert_eq!(page.read64(291 * 8), ptes[291]);
+            tree.destroy();
+        }
+
+        // 3) Bulk unmap BAR1 fallback on both refusal (SIM_MODE=2) and timeout (SIM_MODE=3) (kills M5b)
+        for fail_mode in [2u32, 3] {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9510 + u64::from(fail_mode), FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let base = 0x5_2000_0000u64;
+            let mut ptes = [0u64; 512];
+            for (i, slot) in ptes.iter_mut().enumerate() {
+                *slot = tree.encode_pte_4k(0x9_4000_0000 + (i as u64) * PAGE_4K, false, Protection::ReadWriteAtomic, false, 0);
+            }
+            assert!(tree.write_pte_4k_batch(base, &ptes));
+
+            th::set_sim_mode(fail_mode);
+            th::set_timeout_ns(1_000);
+            th::set_sim_stop_free_ok(true, true);
+            tree.unmap_range(base + 64 * PAGE_4K, 192 * PAGE_4K);
+            assert!(!crate::ce_pt::is_ready(FAKE_POOL_GPU, FAKE_POOL_SESSION));
+            let (_, _, _, fb) = crate::ce_pt::telemetry_snapshot();
+            assert_eq!(fb, 1);
+
+            let (i4, i3, i2, i1, i0, _) = tree.va_indices(base);
+            let p3 = tree.find_pde3(i4).unwrap();
+            let p2 = tree.find_child(p3, i3, PT_LEVEL_PDE2).unwrap();
+            let p1 = tree.find_child(p2, i2, PT_LEVEL_PDE1).unwrap();
+            let p0 = tree.find_child(p1, i1, PT_LEVEL_PDE0).unwrap();
+            let pt = tree.find_child(p0, i0, PT_LEVEL_PTE_4K).unwrap();
+            let page = &tree.pages.as_slice()[pt];
+            assert_eq!(page.read64(63 * 8), ptes[63]);
+            assert_eq!(page.read64(64 * 8), 0, "M5b: unmap BAR1 fallback must zero slot 64 (mode={fail_mode})");
+            assert_eq!(page.read64(255 * 8), 0, "M5b: unmap BAR1 fallback must zero slot 255 (mode={fail_mode})");
+            assert_eq!(page.read64(256 * 8), ptes[256]);
+            tree.destroy();
+        }
+
+        // 4) Real mid-wait RC hit inside submit poll loop (SIM_MODE=4 -> kills M10)
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_mode(4);
+            th::set_timeout_ns(5_000_000);
+            th::set_sim_stop_free_ok(true, true);
+            rmapi_node::test_trace::clear_diags();
+
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9520, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let ptes = [0x9991u64; 128];
+            assert!(tree.write_pte_4k_batch(0x5_3000_0000, &ptes));
+            let diags = rmapi_node::test_trace::take_diags();
+            let rc_diag = diags.iter().find(|d| d.0 == 0x00a9).expect("0x00a9 fallback diag");
+            assert_eq!(
+                rc_diag.1 & 0xffff,
+                crate::ce_pt::fallback_reason::RC_HIT,
+                "M10: wait loop must exit on RC_HIT (not TIMEOUT)"
+            );
+            assert_eq!(rc_diag.2, 31, "Xid 31 recorded");
+            assert_eq!(th::stop_calls(), 1);
+            assert_eq!(th::free_calls(), 1);
+            tree.destroy();
+        }
+    }
+
+    /// L1 + L6:
+    /// - L1a: PCI `.shutdown` arriving mid-wait keeps CE_PT_IN_FLIGHT set and polls CE semaphore
+    ///   until completion within CE_PT_SHUTDOWN_QUIESCE_NS (zero BAR1 fallback).
+    /// - L1b: PCI `.shutdown` when DMA does not complete within quiesce window returns
+    ///   UnconfirmedQuarantine (skips BAR1 fallback on shutting-down GPU, quarantines page).
+    /// - L6: CE_PT_BATCH records owning SysmemPageTree; flushing from a second tree refuses
+    ///   without corrupting the second tree's PDE0s.
+    #[test]
+    fn ce_pt_l1_shutdown_quiesce_and_l6_owner_tree_guard() {
+        use crate::ce_pt::test_hooks::{self as th, OrderEvent};
+        use nv_rs_core::gpu::ce_pt_channel::CePtChipProfile;
+
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+
+        // L1a: shutdown on poll 2, hardware completes on poll 4 -> Done, zero BAR1 fallback
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_shutdown_on_poll(2, 4);
+            th::set_shutdown_quiesce_ns(50_000);
+            th::start_order_trace();
+
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9601, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let ptes = [0xa1a1u64; 128];
+            assert!(tree.write_pte_4k_batch(0x5_4000_0000, &ptes));
+            let trace = th::stop_order_trace();
+            assert_eq!(th::copy_count(), 1);
+            let idx_db = trace.iter().position(|e| matches!(e, OrderEvent::Doorbell(1))).unwrap();
+            let idx_pde0 = trace.iter().position(|e| matches!(e, OrderEvent::Pde0Write(_))).unwrap();
+            assert_eq!(
+                trace[idx_db..idx_pde0].iter().filter(|e| matches!(e, OrderEvent::Bar1Write(0xa1a1))).count(),
+                0,
+                "L1a: completed shutdown quiesce must not run BAR1 fallback"
+            );
+            crate::gsp_bringup::tests::test_set_gpu_shutdown_flag(FAKE_POOL_GPU, false);
+            tree.destroy();
+        }
+
+        // L1b: shutdown on poll 2, never completes -> UnconfirmedQuarantine, ZERO BAR1 fallback
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            th::set_sim_shutdown_on_poll(2, 0);
+            th::set_shutdown_quiesce_ns(5_000);
+            th::start_order_trace();
+
+            let mut tree = SysmemPageTree::new();
+            assert!(tree.init(0x9602, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree.mmu_v3 = true;
+            let ptes = [0xb2b2u64; 128];
+            assert!(!tree.write_pte_4k_batch(0x5_5000_0000, &ptes));
+            let trace = th::stop_order_trace();
+            let idx_db = trace.iter().position(|e| matches!(e, OrderEvent::Doorbell(1))).unwrap();
+            assert_eq!(
+                trace[idx_db..].iter().filter(|e| matches!(e, OrderEvent::Bar1Write(0xb2b2))).count(),
+                0,
+                "L1b: shutdown timeout must skip BAR1 fallback"
+            );
+            assert!(
+                !trace[idx_db..].iter().any(|e| matches!(e, OrderEvent::Pde0Write(_))),
+                "L1b: shutdown timeout must not link PDE0"
+            );
+            crate::gsp_bringup::tests::test_set_gpu_shutdown_flag(FAKE_POOL_GPU, false);
+            tree.destroy();
+        }
+
+        // L6: global batch owned by tree_a refuses flush from tree_b without touching tree_b
+        {
+            let _ce = th::FakeCePtGuard::install(
+                FAKE_POOL_GPU,
+                FAKE_POOL_SESSION,
+                CePtChipProfile::gb202(),
+                FAKE_POOL_FB_BASE,
+                pool.buf,
+                pt_pool::PT_POOL_BYTES,
+            );
+            let mut tree_a = SysmemPageTree::new();
+            let mut tree_b = SysmemPageTree::new();
+            assert!(tree_a.init(0x9603, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            assert!(tree_b.init(0x9604, FAKE_POOL_GPU, FAKE_POOL_SESSION, PtVidmemMode::VidmemVolatile));
+            tree_a.mmu_v3 = true;
+            tree_b.mmu_v3 = true;
+
+            let ptes = [0xc3c3u64; 128];
+            assert!(tree_a.write_pte_4k_batch_inner(0x5_6000_0000, &ptes, true));
+            assert!(!tree_b.flush_ce_pt_batch(), "L6: mismatched owner tree must be refused");
+            assert_eq!(th::doorbell_count(), 0);
+            assert!(tree_a.flush_ce_pt_batch());
+            assert_eq!(th::doorbell_count(), 1);
+            tree_a.destroy();
+            tree_b.destroy();
+        }
+    }
+
+    /// D2 (MEDIUM): failed `flush_gpu_l2_sysmem` on GB202 teardown MUST quarantine all 5 session
+    /// DMA buffers AND abandon (not destroy) `CE_PT_PAGE_TREES[slot]` with 0 `FreePtPage` events.
+    #[test]
+    fn ce_pt_d2_failed_l2_evict_quarantines_dma_and_abandons_tree() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::gpu::ce_pt_channel as pt;
+        use nv_rs_core::gpu::ce_scrub_channel as scrub;
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        use nv_rs_core::gpu::gsp_cuda_mem_580::ctrl_cmd;
+        use nv_rs_core::rmapi::gsp_route::CMD_CE_GET_ALL_PHYSICAL_CAPS;
+
+        fn gb_ok_escape(
+            _gpu_id: u32,
+            escape: u32,
+            top: &mut [u8],
+            params: &mut [u8],
+        ) -> Option<nv_rs_abi::NvStatus> {
+            if escape == 0x2a {
+                let cmd = u32::from_le_bytes(top[0x08..0x0c].try_into().unwrap());
+                if cmd == CMD_CE_GET_ALL_PHYSICAL_CAPS {
+                    params.fill(0);
+                    let present: u64 = (1 << 0) | (1 << 4) | (1 << 5);
+                    params[128..136].copy_from_slice(&present.to_le_bytes());
+                    params[0] = scrub::CE_CAPS_GRCE;
+                    params[8] = 0x04;
+                    params[10] = 0x04;
+                } else if cmd == scrub::CMD_CE_GET_CE_PCE_MASK {
+                    let ce = u32::from_le_bytes(params[0..4].try_into().unwrap())
+                        .saturating_sub(scrub::NV2080_ENGINE_TYPE_COPY0);
+                    let mask: u32 = match ce { 4 => 0x03, 5 => 0x0c, _ => 0 };
+                    params[4..8].copy_from_slice(&mask.to_le_bytes());
+                } else if cmd == ctrl_cmd::GPFIFO_GET_WORK_SUBMIT_TOKEN {
+                    let tok = pt::GB202_DOORBELL_TOKEN_BIT30 | (0x0eu32 << 16) | 5;
+                    params[0..4].copy_from_slice(&tok.to_le_bytes());
+                }
+            }
+            Some(nv_rs_abi::NvStatus::OK)
+        }
+
+        const GPU: u32 = 0x00fe_7201;
+        const SESS: u64 = 0x7201;
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        crate::ce_pt::test_hooks::clear_all_for_test(0);
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+        crate::ce_pt::test_hooks::set_sim_mode(1);
+        crate::ce_pt::test_hooks::enable_mock_dma(FAKE_POOL_FB_BASE, pool.buf, pt_pool::PT_POOL_BYTES);
+        let (ss, pci) = crate::gsp_bringup::tests::test_install_fake_session_full(
+            GPU,
+            SESS,
+            GspFirmwareChipFamily::Gb20x,
+            ArchFamily::Blackwell2,
+            0x1b2a_1000,
+            &[],
+        );
+        unsafe {
+            rmapi_node::test_set_gpu_mmu_v3_override(Some(true));
+            rmapi_node::test_setup_ce_pt_gpu_meta(
+                GPU,
+                0x2000,
+                0xce,
+                &[(4, 0x03), (5, 0x0c)],
+                &[(13, 0x0d), (14, 0x0e)],
+            );
+            crate::gsp_bringup::test_set_forward_escape_hook(Some(gb_ok_escape));
+        }
+
+        let res = unsafe {
+            crate::ce_pt::init_for_pool(GPU, SESS, FAKE_POOL_FB_BASE, pool.buf as *mut c_void)
+        };
+        assert_eq!(res, crate::ce_pt::InitOutcome::Ready);
+        assert_eq!(crate::ce_pt::test_hooks::mock_dma_live_count(), 5);
+
+        let rec = rmapi_node::test_trace::TraceRecording::start_locked();
+        rmapi_node::test_trace::set_evict_fail(true);
+        let confirmed = unsafe { crate::ce_pt::teardown_for_pool(GPU, SESS) };
+        rmapi_node::test_trace::set_evict_fail(false);
+        assert!(confirmed, "STOP_CHANNEL + rm_free succeeded");
+
+        let evs = rec.take();
+        assert!(
+            evs.iter().any(|e| matches!(e, rmapi_node::test_trace::TraceEvent::FlushL2Sysmem(g) if *g == GPU)),
+            "D2: teardown must attempt FlushL2Sysmem on GB202"
+        );
+        let freed_pt_pages = evs
+            .iter()
+            .filter(|e| matches!(e, rmapi_node::test_trace::TraceEvent::FreePtPage(_)))
+            .count();
+        assert_eq!(freed_pt_pages, 0, "D2: failed L2 evict must abandon (never free) CE PT page tree");
+        assert_eq!(
+            crate::ce_pt::test_hooks::mock_dma_live_count(),
+            5,
+            "D2: failed L2 evict must quarantine all 5 session DMA buffers"
+        );
+        assert!(unsafe { ce_pt_page_tree_root(0).is_none() });
+
+        crate::gsp_bringup::test_set_forward_escape_hook(None);
+        rmapi_node::test_set_gpu_mmu_v3_override(None);
+        unsafe { rmapi_node::test_setup_ce_pt_gpu_meta(0, 0, 0, &[], &[]) };
+        crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss, pci);
+        let _ = crate::ce_pt::test_hooks::disable_and_free_mock_dma();
+        crate::ce_pt::test_hooks::clear_all_for_test(0);
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
+    }
+
+    /// D3 (LOW, extends M4): catches EVERY D3 mutant in `setup_inner` / `query_pce_mask` /
+    /// `ce_pt_all_caps`:
+    /// - NV01_ROOT 0-byte alloc retries ONLY on INSERT_DUPLICATE_NAME (0x19), stops immediately on
+    ///   any other error (`detail == 0`), and passes `0xc1e0_7000 + slot*8 + attempt`.
+    /// - NV01_DEVICE_0 sends exact 0x38 bytes with `deviceId=0` at [0..4] and `hClientShare` at [4..8].
+    /// - GA100 on ABI 615 sends TSG 0x1c & channel 0x178 + exact 0x2a0a 136-byte top block; GB202 on
+    ///   ABI 615 is refused at PROFILE with 0 RPCs.
+    /// - GB202 PCE discovery: failed live 0x2a02 uses cached plan; live/plan mismatch fails LCE closed;
+    ///   live 0 stays 0 (no cache fallback); all-stubbed/all-mismatch fails closed (never COPY2);
+    ///   missing meta / ce_init_failed fails closed with 0 caps RPCs; 2 GB202 GPU IDs stay isolated.
+    #[test]
+    fn ce_pt_d3_setup_wire_retry_caps_cache_and_multi_gpu() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use nv_rs_core::gpu::ce_pt_channel as pt;
+        use nv_rs_core::gpu::ce_scrub_channel as scrub;
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        use nv_rs_core::gpu::gsp_cuda_mem_580::ctrl_cmd;
+        use nv_rs_core::rmapi::gsp_route::CMD_CE_GET_ALL_PHYSICAL_CAPS;
+        use std::sync::Mutex;
+
+        /// 0=normal, 1=root duplicate on attempt 0 then OK, 2=root INVALID_ARGUMENT (must NOT retry),
+        /// 3=GB202 live 0x2a02 error (must use cache), 4=GB202 COPY5 mismatch (must pick COPY4),
+        /// 5=GB202 COPY5 live 0 (must stay 0, pick COPY4), 6=GB202 both mismatch (must fail closed).
+        static SCENARIO: AtomicU32 = AtomicU32::new(0);
+        static ROOT_CALLS: AtomicU32 = AtomicU32::new(0);
+        static RPCS: Mutex<std::vec::Vec<(u32, u32, std::vec::Vec<u8>, std::vec::Vec<u8>)>> =
+            Mutex::new(std::vec::Vec::new());
+
+        const GPU_GA: u32 = 0x00fe_7301;
+        const GPU_GB1: u32 = 0x00fe_7302;
+        const GPU_GB2: u32 = 0x00fe_7303;
+        const SESS: u64 = 0x7300;
+
+        fn d3_escape(
+            gpu_id: u32,
+            escape: u32,
+            top: &mut [u8],
+            params: &mut [u8],
+        ) -> Option<nv_rs_abi::NvStatus> {
+            let key = match escape {
+                0x2b | 0x27 => u32::from_le_bytes(top[0x0c..0x10].try_into().unwrap()),
+                0x2a | 0x29 => u32::from_le_bytes(top[0x08..0x0c].try_into().unwrap()),
+                _ => 0,
+            };
+            RPCS.lock().unwrap().push((escape, key, top.to_vec(), params.to_vec()));
+            let sc = SCENARIO.load(Ordering::SeqCst);
+            if escape == 0x2b && key == scrub::NV01_ROOT {
+                let n = ROOT_CALLS.fetch_add(1, Ordering::SeqCst);
+                if sc == 1 && n == 0 {
+                    return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME);
+                }
+                if sc == 2 {
+                    return Some(status::INVALID_ARGUMENT);
+                }
+                return Some(nv_rs_abi::NvStatus::OK);
+            }
+            if escape == 0x2a {
+                if key == scrub::CMD_CE_GET_ALL_CAPS {
+                    params.fill(0);
+                    let present: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+                    params[128..136].copy_from_slice(&present.to_le_bytes());
+                    params[0] = scrub::CE_CAPS_GRCE;
+                    params[4] = 0x04;
+                    params[6] = 0x04;
+                } else if key == CMD_CE_GET_ALL_PHYSICAL_CAPS {
+                    params.fill(0);
+                    let present: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5);
+                    params[128..136].copy_from_slice(&present.to_le_bytes());
+                    params[0] = scrub::CE_CAPS_GRCE;
+                    params[4] = 0x04;
+                    params[8] = 0x04;
+                    params[10] = 0x04;
+                } else if key == scrub::CMD_CE_GET_CE_PCE_MASK {
+                    let ce = u32::from_le_bytes(params[0..4].try_into().unwrap())
+                        .saturating_sub(scrub::NV2080_ENGINE_TYPE_COPY0);
+                    if sc == 3 {
+                        return Some(status::NOT_SUPPORTED);
+                    }
+                    let mask: u32 = if gpu_id == GPU_GA {
+                        match ce { 2 => 0x01, 3 => 0x02, _ => 0 }
+                    } else if sc == 4 {
+                        match ce { 4 => 0x03, 5 => 0x0f, _ => 0 } // COPY5 mismatches plan 0x0c
+                    } else if sc == 5 {
+                        match ce { 4 => 0x03, 5 => 0x00, _ => 0 } // COPY5 live 0 must stay 0
+                    } else if sc == 6 {
+                        match ce { 4 => 0x07, 5 => 0x0f, _ => 0 } // both mismatch -> fail closed
+                    } else if gpu_id == GPU_GB1 {
+                        match ce { 4 => 0x03, _ => 0 }
+                    } else {
+                        match ce { 5 => 0x0c, _ => 0 }
+                    };
+                    params[4..8].copy_from_slice(&mask.to_le_bytes());
+                } else if key == ctrl_cmd::GPFIFO_GET_WORK_SUBMIT_TOKEN {
+                    let tok = if gpu_id == GPU_GA {
+                        (5u32 << 16) | 9
+                    } else if gpu_id == GPU_GB1 || sc == 4 || sc == 5 {
+                        pt::GB202_DOORBELL_TOKEN_BIT30 | (0x0du32 << 16) | 4
+                    } else {
+                        pt::GB202_DOORBELL_TOKEN_BIT30 | (0x0eu32 << 16) | 5
+                    };
+                    params[0..4].copy_from_slice(&tok.to_le_bytes());
+                }
+            }
+            Some(nv_rs_abi::NvStatus::OK)
+        }
+
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        crate::ce_pt::test_hooks::clear_all_for_test(0);
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(true, Ordering::SeqCst);
+        crate::ce_pt::test_hooks::enable_mock_dma(FAKE_POOL_FB_BASE, pool.buf, pt_pool::PT_POOL_BYTES);
+        let test_io = pool.buf as *mut c_void;
+
+        // 1) GA100 on ABI 615 + root duplicate retry (0x19 -> attempt 1) + exact NV0080 bytes + 0x2a0a top
+        {
+            let (ss, pci) = crate::gsp_bringup::tests::test_install_fake_session_full(
+                GPU_GA,
+                SESS,
+                GspFirmwareChipFamily::Ga100,
+                ArchFamily::Ampere,
+                0,
+                &[],
+            );
+            crate::rmapi_node::nv_rs_rmapi_set_gsp_abi(615);
+            unsafe {
+                rmapi_node::test_set_gpu_mmu_v3_override(Some(false));
+                rmapi_node::test_setup_ce_pt_gpu_meta(GPU_GA, 0x2000, 0, &[], &[(11, 4), (12, 5)]);
+                crate::gsp_bringup::test_set_forward_escape_hook(Some(d3_escape));
+            }
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            SCENARIO.store(1, Ordering::SeqCst);
+            ROOT_CALLS.store(0, Ordering::SeqCst);
+            RPCS.lock().unwrap().clear();
+
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GA, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 2, "must retry once on INSERT_DUPLICATE_NAME");
+            let rpcs = RPCS.lock().unwrap().clone();
+            // Verify root attempt 0 & attempt 1 handles and 0-byte params
+            let roots: std::vec::Vec<_> = rpcs.iter().filter(|r| r.0 == 0x2b && r.1 == scrub::NV01_ROOT).collect();
+            assert_eq!(roots.len(), 2);
+            assert_eq!(roots[0].3.len(), 0);
+            assert_eq!(roots[1].3.len(), 0);
+            let h0 = u32::from_le_bytes(roots[0].2[0..4].try_into().unwrap());
+            let h1 = u32::from_le_bytes(roots[1].2[0..4].try_into().unwrap());
+            assert_eq!(h1, h0 + 1);
+            // Verify NV01_DEVICE_0 0x38 bytes, deviceId=0 at [0..4], hClientShare=h1 at [4..8]
+            let dev = rpcs.iter().find(|r| r.0 == 0x2b && r.1 == scrub::NV01_DEVICE_0).unwrap();
+            assert_eq!(dev.3.len(), 0x38);
+            assert_eq!(u32::from_le_bytes(dev.3[0..4].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(dev.3[4..8].try_into().unwrap()), h1);
+            // Verify GA100 sends 0x2a0a (NOT 0x2a0b) with 136-byte control top block
+            let caps_call = rpcs.iter().find(|r| r.0 == 0x2a && r.1 == scrub::CMD_CE_GET_ALL_CAPS).unwrap();
+            assert_eq!(u32::from_le_bytes(caps_call.2[0x18..0x1c].try_into().unwrap()), 136);
+            assert!(!rpcs.iter().any(|r| r.0 == 0x2a && r.1 == CMD_CE_GET_ALL_PHYSICAL_CAPS));
+            // Verify ABI 615 TSG (0x1c) and Channel (0x178) sizes
+            assert_eq!(rpcs.iter().find(|r| r.0 == 0x2b && r.1 == scrub::KEPLER_CHANNEL_GROUP_A).unwrap().3.len(), 0x1c);
+            assert_eq!(rpcs.iter().find(|r| r.0 == 0x2b && r.1 == scrub::AMPERE_CHANNEL_GPFIFO_A).unwrap().3.len(), 0x178);
+
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GA, SESS) });
+
+            // Non-0x19 root error must stop immediately after 1 attempt (NO retry loop)
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GA);
+            SCENARIO.store(2, Ordering::SeqCst);
+            ROOT_CALLS.store(0, Ordering::SeqCst);
+            rmapi_node::test_trace::clear_diags();
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GA, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::FailedConfirmed
+            );
+            assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1, "non-0x19 root error must not retry");
+            let d = rmapi_node::test_trace::take_diags().into_iter().find(|x| x.0 == 0x00a8).unwrap();
+            assert_eq!(d.3, 0, "detail == attempt == 0");
+
+            crate::rmapi_node::nv_rs_rmapi_set_gsp_abi(620);
+            crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss, pci);
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+        }
+
+        // 2) GB202 on ABI 615 refused at PROFILE with 0 RPCs; GB202 cached fallback, live mismatch,
+        //    live 0, all-mismatch fail-closed, ce_init_failed, and 2-GPU isolation!
+        {
+            let (ss1, pci1) = crate::gsp_bringup::tests::test_install_fake_session_full(
+                GPU_GB1,
+                SESS,
+                GspFirmwareChipFamily::Gb20x,
+                ArchFamily::Blackwell2,
+                0x1b2a_1000,
+                &[],
+            );
+            let (ss2, pci2) = crate::gsp_bringup::tests::test_install_fake_session_full(
+                GPU_GB2,
+                SESS,
+                GspFirmwareChipFamily::Gb20x,
+                ArchFamily::Blackwell2,
+                0x1b2a_1000,
+                &[],
+            );
+            rmapi_node::test_set_gpu_mmu_v3_override(Some(true));
+            crate::gsp_bringup::test_set_forward_escape_hook(Some(d3_escape));
+
+            // GB202 on ABI 615 -> refused at PROFILE with 0 RPCs
+            crate::rmapi_node::nv_rs_rmapi_set_gsp_abi(615);
+            RPCS.lock().unwrap().clear();
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB1, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::FailedConfirmed
+            );
+            assert!(RPCS.lock().unwrap().is_empty(), "GB202 on ABI 615 must send 0 RPCs");
+            crate::rmapi_node::nv_rs_rmapi_set_gsp_abi(620);
+            crate::ce_pt::test_hooks::clear_all_for_test(0);
+
+            // Install GB202 meta for GPU_GB2 with COPY4=0x03, COPY5=0x0c
+            unsafe {
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(
+                    1,
+                    GPU_GB2,
+                    0x2000,
+                    0xce,
+                    false,
+                    &[(4, 0x03), (5, 0x0c)],
+                    &[(13, 0x0d), (14, 0x0e)],
+                );
+            }
+
+            // 2a) Live 0x2a02 fails -> cached fallback selects COPY5 (0x0c)
+            SCENARIO.store(3, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB2), Some((5, 0x0c)));
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GB2, SESS) });
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB2);
+
+            // 2b) Live 0x2a02 mismatches plan on COPY5 -> rejects COPY5, picks COPY4 (0x03)
+            SCENARIO.store(4, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB2), Some((4, 0x03)));
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GB2, SESS) });
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB2);
+
+            // 2c) Live 0x2a02 returns OK with 0 on COPY5 -> stays 0 (no cache fallback), picks COPY4 (0x03)
+            SCENARIO.store(5, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB2), Some((4, 0x03)));
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GB2, SESS) });
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB2);
+
+            // 2d) Both COPY4 & COPY5 mismatch -> fails closed at CE_SELECT (never COPY2)
+            SCENARIO.store(6, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::FailedConfirmed
+            );
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB2);
+
+            // 2e) ce_init_failed=true fails closed with 0 caps RPCs
+            unsafe {
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(
+                    1,
+                    GPU_GB2,
+                    0x2000,
+                    0xce,
+                    true,
+                    &[(4, 0x03), (5, 0x0c)],
+                    &[(13, 0x0d), (14, 0x0e)],
+                );
+            }
+            SCENARIO.store(0, Ordering::SeqCst);
+            RPCS.lock().unwrap().clear();
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::FailedConfirmed
+            );
+            assert!(
+                !RPCS.lock().unwrap().iter().any(|r| r.0 == 0x2a && r.1 == CMD_CE_GET_ALL_PHYSICAL_CAPS),
+                "ce_init_failed must skip 0x2a0b RPC"
+            );
+            crate::ce_pt::test_hooks::clear_all_for_test(GPU_GB2);
+
+            // 2f) Multi-GPU isolation: GPU_GB1 has COPY4=0x03 only, GPU_GB2 has COPY5=0x0c only
+            unsafe {
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(
+                    0,
+                    GPU_GB1,
+                    0x2000,
+                    0xee, // COPY5 stubbed on GPU_GB1, COPY4 live
+                    false,
+                    &[(4, 0x03)],
+                    &[(13, 0x0d)],
+                );
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(
+                    1,
+                    GPU_GB2,
+                    0x2000,
+                    0xde, // COPY4 stubbed on GPU_GB2, COPY5 live
+                    false,
+                    &[(5, 0x0c)],
+                    &[(14, 0x0e)],
+                );
+            }
+            SCENARIO.store(0, Ordering::SeqCst);
+            crate::ce_pt::test_hooks::set_sim_mode(1);
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB1, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(
+                unsafe { crate::ce_pt::init_for_pool(GPU_GB2, SESS, FAKE_POOL_FB_BASE, test_io) },
+                crate::ce_pt::InitOutcome::Ready
+            );
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB1), Some((4, 0x03)));
+            assert_eq!(crate::ce_pt::test_hooks::engine_ce(GPU_GB2), Some((5, 0x0c)));
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GB1, SESS) });
+            assert!(unsafe { crate::ce_pt::teardown_for_pool(GPU_GB2, SESS) });
+
+            crate::gsp_bringup::test_set_forward_escape_hook(None);
+            rmapi_node::test_set_gpu_mmu_v3_override(None);
+            unsafe {
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(0, 0, 0, 0, false, &[], &[]);
+                rmapi_node::test_setup_ce_pt_gpu_meta_slot(1, 0, 0, 0, false, &[], &[]);
+            }
+            crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss1, pci1);
+            crate::gsp_bringup::tests::test_retire_fake_ga100_session(ss2, pci2);
+        }
+
+        let _ = crate::ce_pt::test_hooks::disable_and_free_mock_dma();
+        crate::ce_pt::test_hooks::clear_all_for_test(0);
+        crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
     }
 }
