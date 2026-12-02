@@ -6584,6 +6584,22 @@ pub(crate) unsafe fn ce_scrub_reserve_chid(gpu_id: u32, chid: u32) {
     }
 }
 
+/// Queries CE all-caps (`136` bytes) for the kernel CE page-table writer (`ce_pt.rs`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock` (`pt_pool_ensure` init path).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn ce_pt_all_caps(
+    gpu_id: u32,
+    h_client: u32,
+    h_subdev: u32,
+    is_gb202: bool,
+    buf: &mut [u8],
+) -> nv_rs_abi::NvStatus {
+    ce_scrub_all_caps(gpu_id, h_client, h_subdev, is_gb202, buf)
+}
+
 /// Queries CE all-caps (`136` bytes) for the kernel CE scrubber.
 /// - On GA100 (`!is_gb202`): forwards `0x2080_2a0a` (`CMD_CE_GET_ALL_CAPS`) directly.
 /// - On GB202 (`is_gb202`): fails closed if `GSP_GPU_META` is absent or `ce_init_failed` is set,
@@ -6643,6 +6659,16 @@ pub(crate) unsafe fn ce_scrub_all_caps(
 /// Returns the cached non-zero PCE mask for `ce` recorded during Blackwell CE mapping init
 /// (`gsp_init_blackwell_ce_mappings`), or `None` if meta is absent, `ce_init_failed`, `ce` is
 /// stubbed, or no PCE mask was recorded.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock` (`pt_pool_ensure` init path).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn ce_pt_pce_mask_cached(gpu_id: u32, ce: u32) -> Option<u32> {
+    ce_scrub_pce_mask_cached(gpu_id, ce)
+}
+
+/// Returns the cached non-zero PCE mask for `ce` recorded during Blackwell CE mapping init.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
@@ -10071,7 +10097,7 @@ unsafe fn gsp_sync_static_info(node: &mut Node, gpu_id: u32) {
             tbl[slot].ce_sysmem_write_mask = ce_sysmem_write_mask;
             if is_gb20x && !ce_init_failed {
                 let mut pm = 0usize;
-                while pm < tbl[slot].ce_pce_masks.len() {
+                while pm < tbl[slot].ce_pce_masks.len() && pm < pce_masks_buf.len() {
                     tbl[slot].ce_pce_masks[pm] = pce_masks_buf[pm];
                     pm += 1;
                 }
@@ -26183,6 +26209,33 @@ pub(crate) mod uvm_map_fixture {
             test_trace::clear_sysmem_phys();
             FD_OWNER.store(0, Ordering::SeqCst);
             unsafe { RMAPI_NODE_PTR = self.prev };
+        }
+    }
+
+    #[test]
+    fn ce_pt_pce_mask_cached_strips_gb202_stubs_and_honors_init_failed() {
+        let _lock = crate::test_lock::lock();
+        const GPU: u32 = 0x00fe_705d;
+        unsafe {
+            let tbl = &mut *ptr::addr_of_mut!(GSP_GPU_META);
+            tbl[0].reset_in_place();
+            tbl[0].gpu_id = GPU;
+            tbl[0].synced = true;
+            tbl[0].ce_init_failed = false;
+            tbl[0].ce_stubbed_mask = 0xce; // COPY1,2,3,6,7 stubbed
+            tbl[0].ce_pce_masks[2] = 0x01; // even if non-zero, stubbed bit strips it
+            tbl[0].ce_pce_masks[4] = 0x03;
+            tbl[0].ce_pce_masks[5] = 0x0c;
+
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 2), None);
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 4), Some(0x03));
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 5), Some(0x0c));
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 9), None);
+
+            tbl[0].ce_init_failed = true;
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 4), None);
+            assert_eq!(ce_pt_pce_mask_cached(GPU, 5), None);
+            tbl[0].reset_in_place();
         }
     }
 }

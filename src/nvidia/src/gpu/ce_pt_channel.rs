@@ -104,6 +104,13 @@ pub const H_PT_USERD: u32 = 0x705c_0020;
 pub const H_PT_CHANNEL: u32 = 0x705c_0030;
 pub const H_PT_COPY: u32 = 0x705c_0040;
 
+/// Exact GSP-RM RM-alloc / RM-control parameter block sizes (byte-for-byte parity with
+/// `ce_scrub.rs` and `ce_scrub_channel.rs`).
+pub const CLIENT_ALLOC_PARAMS_BYTES: usize = 0;
+pub const DEVICE_ALLOC_PARAMS_BYTES: usize = 0x38;
+pub const SUBDEVICE_ALLOC_PARAMS_BYTES: usize = 4;
+pub const WORK_SUBMIT_TOKEN_BYTES: usize = 4;
+
 /// Synchronous timeout for one CE PT batch (`250 ms`). Normal 128 KiB batches finish in
 /// `15-50 us`; exceeding this trips immediate fallback to CPU BAR1 writes.
 pub const CE_PT_TIMEOUT_NS: u64 = 250_000_000;
@@ -611,5 +618,39 @@ mod tests {
         assert!(ce_pt_gp_entry(1, words).is_some());
         assert_ne!(pb_block_va(0), pb_block_va(1));
         assert_eq!(pb_block_va(2), pb_block_va(0));
+    }
+
+    #[test]
+    fn rm_rpc_param_sizes_match_ce_scrub_and_gsp_580_abi() {
+        use crate::gpu::gsp_cuda_mem_580::{SET_PAGE_DIR_CTRL_BYTES, TSG_PROMOTE_FAULT_BUF_BYTES};
+        use crate::rmapi::gsp_route::{
+            ChannelAllocLayout, TSG_ALLOC_PARAMS_BYTES_580, TSG_ALLOC_PARAMS_BYTES_615,
+        };
+
+        assert_eq!(CLIENT_ALLOC_PARAMS_BYTES, 0);
+        assert_eq!(DEVICE_ALLOC_PARAMS_BYTES, 0x38);
+        assert_eq!(SUBDEVICE_ALLOC_PARAMS_BYTES, 4);
+        assert_eq!(CE_GET_ALL_CAPS_BYTES, 136);
+        assert_eq!(ce_scrub_channel::CE_GET_CE_PCE_MASK_BYTES, 8);
+        assert_eq!(NV_VASPACE_ALLOC_PARAMS_BYTES, 0x38);
+        assert_eq!(SET_PAGE_DIR_CTRL_BYTES, 0x20);
+        assert_eq!(TSG_ALLOC_PARAMS_BYTES_580, 0x14);
+        assert_eq!(TSG_ALLOC_PARAMS_BYTES_615, 0x1c);
+        assert_eq!(TSG_PROMOTE_FAULT_BUF_BYTES, 0x58);
+        assert_eq!(ChannelAllocLayout::R580.size, 0x170);
+        assert_eq!(ChannelAllocLayout::R615.size, 0x178);
+        assert_eq!(ce_scrub_channel::COPY_ALLOC_PARAMS_BYTES, 8);
+        assert_eq!(ce_scrub_channel::GPFIFO_SCHEDULE_BYTES, 3);
+        assert_eq!(WORK_SUBMIT_TOKEN_BYTES, 4);
+
+        // encode_device_alloc MUST reject 0x28 and accept 0x38 (regression for .54 0x3b bug)
+        let mut short = [0u8; 0x28];
+        assert!(!ce_scrub_channel::encode_device_alloc(&mut short, 0xc1e0_7000));
+        let mut full = [0u8; DEVICE_ALLOC_PARAMS_BYTES];
+        assert!(ce_scrub_channel::encode_device_alloc(&mut full, 0xc1e0_7000));
+        assert_eq!(
+            u32::from_le_bytes(full[0x04..0x08].try_into().unwrap()),
+            0xc1e0_7000
+        );
     }
 }

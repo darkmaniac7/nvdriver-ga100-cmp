@@ -560,7 +560,7 @@ unsafe fn rm_register_sysmem_page(
 
 #[inline(never)]
 unsafe fn query_token(gpu_id: u32, h_client: u32, h_channel: u32) -> Option<u32> {
-    let mut b = [0u8; 4];
+    let mut b = [0u8; pt::WORK_SUBMIT_TOKEN_BYTES];
     if rm_control(
         gpu_id,
         h_client,
@@ -571,7 +571,7 @@ unsafe fn query_token(gpu_id: u32, h_client: u32, h_channel: u32) -> Option<u32>
     {
         return Some(u32::from_le_bytes(b));
     }
-    b = [0u8; 4];
+    b = [0u8; pt::WORK_SUBMIT_TOKEN_BYTES];
     if rm_control(
         gpu_id,
         h_client,
@@ -585,10 +585,22 @@ unsafe fn query_token(gpu_id: u32, h_client: u32, h_channel: u32) -> Option<u32>
     None
 }
 
+/// Queries `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`) for logical copy engine `ce`.
+/// Matches `wt-gb202-ce-scrub` `ce_scrub::query_pce_mask` exactly: on GB202
+/// (`use_blackwell_cache`), a live `OK` returning `0` stays `0`, a live non-zero mask that
+/// disagrees with `ce_pt_pce_mask_cached` fails that LCE closed (`Some(0)`), and a failed live
+/// `0x2080_2a02` falls back to the cached Blackwell CE mapping plan from `GSP_GPU_META`.
 #[inline(never)]
-unsafe fn query_pce_mask(gpu_id: u32, h_client: u32, ce: u32) -> Option<u32> {
+unsafe fn query_pce_mask(
+    gpu_id: u32,
+    h_client: u32,
+    ce: u32,
+    use_blackwell_cache: bool,
+) -> Option<u32> {
     let mut q = [0u8; scrub::CE_GET_CE_PCE_MASK_BYTES];
-    scrub::encode_ce_pce_mask_query(&mut q, ce);
+    if !scrub::encode_ce_pce_mask_query(&mut q, ce) {
+        return None;
+    }
     let st = rm_control(
         gpu_id,
         h_client,
@@ -597,10 +609,25 @@ unsafe fn query_pce_mask(gpu_id: u32, h_client: u32, ce: u32) -> Option<u32> {
         &mut q,
     );
     if st == NvStatus::OK {
-        scrub::decode_ce_pce_mask(&q)
-    } else {
-        None
+        let live = scrub::decode_ce_pce_mask(&q);
+        if use_blackwell_cache {
+            if let Some(m) = live {
+                if m != 0 {
+                    let planned = crate::rmapi_node::ce_pt_pce_mask_cached(gpu_id, ce);
+                    if planned != Some(m) {
+                        return Some(0);
+                    }
+                }
+            }
+        }
+        return live;
     }
+    if use_blackwell_cache {
+        if let Some(cached) = crate::rmapi_node::ce_pt_pce_mask_cached(gpu_id, ce) {
+            return Some(cached);
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -828,24 +855,26 @@ unsafe fn setup_inner(
 
     let params = &mut *ptr::addr_of_mut!(CE_PT_PARAMS);
 
-    // 1. Allocate privileged GSP-RM root client handle (disjoint namespace 0xc1e0_7000..703f)
+    // 1. Allocate privileged GSP-RM root client handle (disjoint namespace 0xc1e0_7000..703f).
+    //    Matches ce_scrub.rs: 0-byte empty params and retry only on INSERT_DUPLICATE_NAME.
     let mut cl = 0u32;
     let mut last_st = status::INVALID_STATE;
     let mut attempt = 0u32;
     while attempt < pt::CE_PT_CLIENT_ATTEMPTS {
         let cand = pt::ce_pt_client_handle(slot as u32, attempt);
-        let mut cbuf = [0u8; 4];
-        wr32(&mut cbuf, 0, cand);
-        let st = rm_alloc(gpu_id, cand, cand, cand, scrub::NV01_ROOT, &mut cbuf);
+        let st = rm_alloc(gpu_id, cand, cand, cand, scrub::NV01_ROOT, &mut []);
         if st == NvStatus::OK {
             cl = cand;
             break;
         }
         last_st = st;
+        if st != status::INSERT_DUPLICATE_NAME {
+            break;
+        }
         attempt += 1;
     }
     if cl == 0 {
-        return Err((step::CLIENT, last_st, slot as u64));
+        return Err((step::CLIENT, last_st, u64::from(attempt)));
     }
     {
         let e = engine_mut(slot);
@@ -855,44 +884,44 @@ unsafe fn setup_inner(
         e.mthd_stride = mthd_stride;
     }
 
-    // 2. Device + Subdevice
-    scrub::encode_device_alloc(params, cl);
+    // 2. Device (NV0080_ALLOC_PARAMETERS = 0x38 bytes) + Subdevice (4 bytes), exact ce_scrub parity.
+    if !scrub::encode_device_alloc(params, cl) {
+        return Err((step::DEVICE, status::INVALID_ARGUMENT, 0));
+    }
     let st = rm_alloc(
         gpu_id,
         cl,
         cl,
         pt::H_PT_DEVICE,
         scrub::NV01_DEVICE_0,
-        &mut params[..0x28],
+        &mut params[..pt::DEVICE_ALLOC_PARAMS_BYTES],
     );
     if st != NvStatus::OK {
         return Err((step::DEVICE, st, 0));
     }
-    let mut sbuf = [0u8; 4];
+    scrub::zero_params(&mut params[..pt::SUBDEVICE_ALLOC_PARAMS_BYTES]);
     let st = rm_alloc(
         gpu_id,
         cl,
         pt::H_PT_DEVICE,
         pt::H_PT_SUBDEVICE,
         scrub::NV20_SUBDEVICE_0,
-        &mut sbuf,
+        &mut params[..pt::SUBDEVICE_ALLOC_PARAMS_BYTES],
     );
     if st != NvStatus::OK {
         return Err((step::SUBDEVICE, st, 0));
     }
 
-    // 3. Discover async non-GRCE Copy Engine (GA100 0x2080_2a0a, GB202 0x2080_2a0b + PCE filter)
+    // 3. Discover async non-GRCE Copy Engine:
+    //    - GA100: 0x2080_2a0a + live 0x2080_2a02
+    //    - GB202: gsp_exec_blackwell_ce_all_caps (0x2080_2a0b + ce_stubbed_mask strip + present
+    //      rebuild) + 0x2080_2a02 with cached Blackwell PCE-mask fallback/verification.
     scrub::zero_params(&mut params[..scrub::CE_GET_ALL_CAPS_BYTES]);
-    let caps_cmd = if profile.use_blackwell_ce_caps {
-        pt::CMD_CE_GET_ALL_PHYSICAL_CAPS
-    } else {
-        scrub::CMD_CE_GET_ALL_CAPS
-    };
-    let caps_st = rm_control(
+    let caps_st = crate::rmapi_node::ce_pt_all_caps(
         gpu_id,
         cl,
         pt::H_PT_SUBDEVICE,
-        caps_cmd,
+        profile.use_blackwell_ce_caps,
         &mut params[..scrub::CE_GET_ALL_CAPS_BYTES],
     );
     let caps_slice = (caps_st == NvStatus::OK).then_some(&params[..scrub::CE_GET_ALL_CAPS_BYTES]);
@@ -900,7 +929,7 @@ unsafe fn setup_inner(
         &profile,
         caps_slice,
         |eng| crate::rmapi_node::ce_scrub_runlist(gpu_id, eng).is_some(),
-        |ce_idx| query_pce_mask(gpu_id, cl, ce_idx),
+        |ce_idx| query_pce_mask(gpu_id, cl, ce_idx, profile.use_blackwell_ce_caps),
     ) else {
         return Err((step::CE_SELECT, caps_st, 0));
     };
@@ -952,7 +981,10 @@ unsafe fn setup_inner(
     engine_mut(slot).mthd_dma = mthd_dma;
     engine_mut(slot).mthd_phys = mthd_phys;
 
-    // Verify all DMA physical addresses fit inside the chip's CE physical address limit.
+    // Verify 4 KiB alignment and CE physical address limit on all session DMA buffers.
+    if (ring_phys | staging_phys | userd_phys | inst_phys | mthd_phys) & 0xfff != 0 {
+        return Err((step::DMA, status::INVALID_ADDRESS, ring_phys));
+    }
     let addr_lim = profile.ce_addr_limit();
     if staging_phys.checked_add(pt::CE_PT_STAGING_BYTES as u64).is_none_or(|e| e > addr_lim)
         || ring_phys.checked_add(pt::CE_PT_RING_BYTES).is_none_or(|e| e > addr_lim)
