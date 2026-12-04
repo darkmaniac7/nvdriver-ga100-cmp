@@ -2,7 +2,9 @@
 //! every read of the parameter, the `uvm_pt_vidmem_resolved` value set at load, and the gate of
 //! the page-table pool shutdown at GSP teardown) against their Rust twins in `pt_pool.rs`, so
 //! that the two cannot drift apart unnoticed.
-use nv_rs_core::uvm::pt_pool::{pool_possible, resolved_at_load, PtVidmemRequest, PT_VIDMEM_AUTO};
+use nv_rs_core::uvm::pt_pool::{
+    pool_possible, resolved_at_load, PtVidmemRequest, PT_VIDMEM_AUTO, PT_VIDMEM_AUTO_GA100,
+};
 
 extern "C" {
     fn nv_rs_fixture_pt_vidmem_clamp(raw: u32) -> u32;
@@ -31,6 +33,12 @@ fn c_rules_match_pt_pool_decode_and_resolved_at_load() {
     }
     assert_eq!(unsafe { nv_rs_fixture_pt_resolved_at_load(PT_VIDMEM_AUTO, 0) }, PT_VIDMEM_AUTO);
     assert_eq!(unsafe { nv_rs_fixture_pt_resolved_at_load(PT_VIDMEM_AUTO, 1) }, 0);
+    // 4 (auto on GA100 only) reaches Rust as 4, and reads 4 until the first decision.
+    assert_eq!(unsafe { nv_rs_fixture_pt_vidmem_clamp(PT_VIDMEM_AUTO_GA100) }, 4);
+    assert_eq!(PtVidmemRequest::from_param(4), PtVidmemRequest::AutoGa100);
+    assert_eq!(unsafe { nv_rs_fixture_pt_resolved_at_load(PT_VIDMEM_AUTO_GA100, 0) }, 4);
+    assert_eq!(unsafe { nv_rs_fixture_pt_resolved_at_load(PT_VIDMEM_AUTO_GA100, 1) }, 0);
+    assert_eq!(unsafe { nv_rs_fixture_pt_vidmem_clamp(5) }, 0, "above 4: 0");
     println!("{{\"uvm_pt_mode_c_rust_cases\":{cases}}}");
 }
 
@@ -49,5 +57,7 @@ fn c_pool_shutdown_gate_matches_pt_pool_pool_possible() {
     }
     assert!(unsafe { nv_rs_fixture_pt_pool_possible(0, 1) } != 0, "the placebo at uvm_pt_vidmem=0");
     assert_eq!(unsafe { nv_rs_fixture_pt_pool_possible(0, 0) }, 0, "the default: no pool");
+    assert!(unsafe { nv_rs_fixture_pt_pool_possible(4, 0) } != 0, "4 can hold a pool");
+    assert_eq!(unsafe { nv_rs_fixture_pt_pool_possible(5, 0) }, 0, "above 4: no pool");
     println!("{{\"uvm_pt_mode_pool_gate_cases\":{cases}}}");
 }

@@ -64,6 +64,16 @@ extern "C" {
     fn nv_rs_uvm_hypervisor_present() -> bool;
     fn nv_rs_uvm_pt_probe_light(io: *mut c_void, best_ns: *mut u64) -> i32;
     fn nv_rs_uvm_pt_auto_log(gpu_id: u32, mode: u32, reasons: u32, best_ns: u64, stores: u32);
+    fn nv_rs_uvm_pt_probe_rounds(io: *mut c_void, round_ns: *mut u64, rounds: u32) -> i32;
+    fn nv_rs_uvm_pt_auto_median_log(
+        gpu_id: u32,
+        mode: u32,
+        reasons: u32,
+        median_ns: u64,
+        best_ns: u64,
+        stores: u32,
+        rounds: u32,
+    );
     fn nv_rs_uvm_pt_vidmem_resolved_set(mode: u32);
     fn nv_rs_uvm_pt_ioremap(phys: u64, size: u64) -> *mut c_void;
     fn nv_rs_uvm_pt_iounmap(io: *mut c_void);
@@ -2602,7 +2612,8 @@ fn note_sysmem_map(handle: u32, base: u64, length: u64, stats: &SysmemMapStats, 
 ///   `fb_carve_top_down` placebo at mode 0; with `uvm_pt_vidmem=3`, 0x100 | the mode auto chose
 ///   | `pt_pool::auto_reason` bits << 12, and c = 0 when the chunk was let go; b = 0 as well
 ///   when auto decided before carving one, under a hypervisor without `bar1_store_probe=1`,
-///   `auto_reason::SKIPPED`) or
+///   `auto_reason::SKIPPED`; with `uvm_pt_vidmem=4` the same with 0x200 for 0x100, and b = 0
+///   also on a chip but GA100, `auto_reason::NOT_GA100`) or
 ///   0x8000_0000 | reason (1 no physical-mode BAR1 on an active session, 2 no pool slot,
 ///   3 FB allocation failed, 4 BAR1 window unknown or too small, 5 ioremap failed,
 ///   6 already retired in this session). Under `uvm_pt_vidmem=3`, reasons 3 to 5 are a
@@ -2643,6 +2654,10 @@ const PT_DIAG_POOL_IO: u32 = 0x00a6;
 /// `0x00a7` line 4, an auto decision: a = gpu_id << 32 | 4, b = fastest round ns (of
 ///   `AUTO_PROBE_ROUNDS` x `AUTO_PROBE_STORES` stores; 0 without a probe), c = canary ok |
 ///   hypervisor << 1, d = mode chosen | `auto_reason` bits << 8.
+/// `0x00a7` line 6, a `uvm_pt_vidmem=4` decision: a = gpu_id << 32 | 6, b = median round ns
+///   (of `AUTO_MEDIAN_ROUNDS` x `AUTO_PROBE_STORES` stores; 0 without a probe), c = fastest
+///   round ns, d = mode chosen | `auto_reason` bits << 8 | canary ok << 24 | hypervisor << 25 |
+///   GA100 << 26.
 const PT_DIAG_PROBE: u32 = 0x00a7;
 
 /// Page-table pool I/O over some span: one tree's life, or one pool's.
@@ -2824,8 +2839,8 @@ struct VidPtPool {
     /// Mode its trees run in; `Off` for the `fb_carve_top_down` placebo at `uvm_pt_vidmem=0`, a
     /// chunk carved, mapped and retired as a pool's from which no tree takes a page.
     mode: PtVidmemMode,
-    /// `uvm_pt_vidmem=3` resolved to 0 in `session` and let the chunk go (or none could be
-    /// carved or mapped): later trees of the session get sysmem pages without a new probe, a
+    /// `uvm_pt_vidmem=3` or `4` resolved to 0 in `session` and let the chunk go (or none could
+    /// be carved or mapped): later trees of the session get sysmem pages without a new probe, a
     /// new carve or a diag line.
     auto_off: bool,
 }
@@ -2934,6 +2949,64 @@ fn pt_gsp_bar1_session(gpu_id: u32) -> Option<u64> {
     crate::gsp_bringup::physical_bar1_session(gpu_id)
 }
 
+/// Whether `gpu_id`'s live GSP-RM session is GA100 (`gsp_bringup::session_family`, which takes
+/// the GSP RPC mutex; host tests fake their test GPU's family). For `uvm_pt_vidmem=4` only.
+#[inline(always)]
+fn pt_gsp_is_ga100(gpu_id: u32) -> bool {
+    use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+    #[cfg(test)]
+    if let Some(family) = tests::fake_gsp_family(gpu_id) {
+        return matches!(family, Some(GspFirmwareChipFamily::Ga100));
+    }
+    matches!(crate::gsp_bringup::session_family(gpu_id), Some(GspFirmwareChipFamily::Ga100))
+}
+
+/// The auto rule a pool creation runs, with what it read of the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoRule {
+    /// `uvm_pt_vidmem=3`: `pt_pool::resolve_auto` on the fastest of `AUTO_PROBE_ROUNDS` rounds.
+    Fastest,
+    /// `uvm_pt_vidmem=4`: `pt_pool::resolve_auto_median` on the median of
+    /// `AUTO_MEDIAN_ROUNDS` rounds; `ga100`: the GPU's GSP-RM session is GA100.
+    MedianGa100 { ga100: bool },
+}
+
+impl AutoRule {
+    /// The rule of `request` for `gpu_id` (`Fastest` for any request but `AutoGa100`; only an
+    /// auto request ever uses it). Only `AutoGa100` reads the chip family, which takes the GSP
+    /// RPC mutex: pool creation holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`, which order
+    /// before it.
+    #[inline]
+    fn of(request: PtVidmemRequest, gpu_id: u32) -> Self {
+        if request == PtVidmemRequest::AutoGa100 {
+            Self::MedianGa100 { ga100: pt_gsp_is_ga100(gpu_id) }
+        } else {
+            Self::Fastest
+        }
+    }
+
+    /// Whether the rule carves and probes a chunk before it decides.
+    #[inline]
+    fn probes(self, hypervisor: bool, bar1_store_probe: bool) -> bool {
+        match self {
+            Self::Fastest => pt_pool::auto_probes(hypervisor, bar1_store_probe),
+            Self::MedianGa100 { ga100 } => {
+                pt_pool::auto_median_probes(ga100, hypervisor, bar1_store_probe)
+            }
+        }
+    }
+
+    /// The decision's bits of diag 0x00a0 d: 0x100 (`3`) or 0x200 (`4`) | reasons << 12.
+    #[inline]
+    fn diag_bits(self, d: pt_pool::AutoDecision) -> u64 {
+        let tag = match self {
+            Self::Fastest => 0x100,
+            Self::MedianGa100 { .. } => 0x200,
+        };
+        tag | (u64::from(d.reasons) << 12)
+    }
+}
+
 /// `rmapi_node::gpu_uses_mmu_v3`, for tree creation (host tests fake their test GPU's format).
 #[inline(always)]
 unsafe fn pt_gpu_uses_mmu_v3(gpu_id: u32) -> bool {
@@ -2966,18 +3039,21 @@ fn pt_pool_active(gpu_id: u32, session: u64) -> Option<&'static mut VidPtPool> {
 /// cannot be carved or mapped (reasons 3 to 5) is an auto decision of 0 too. Under a
 /// hypervisor without `bar1_store_probe=1` (`pt_pool::auto_probes`) auto decides 0 before any
 /// carve: no chunk is taken and no BAR1 store is made, except for the placebo, which
-/// `fb_carve_top_down` still carves and maps (unprobed).
+/// `fb_carve_top_down` still carves and maps (unprobed). `uvm_pt_vidmem=4` runs the same way
+/// with `pt_pool::resolve_auto_median` ([`AutoRule::MedianGa100`]), and decides 0 before any
+/// carve on a chip but GA100 as well (`pt_pool::auto_median_probes`).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (GSP_FB_ALLOC, the GPU node table) and `nv_rs_uvm_lock`.
 #[inline(never)]
 unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     let request = PtVidmemRequest::from_param(nv_rs_uvm_pt_vidmem_mode());
-    let auto = request == PtVidmemRequest::Auto;
+    let auto = request.is_auto();
     let mode = match request {
         PtVidmemRequest::Fixed(mode) => mode,
         // Until the probe decides: the mode auto picks when nothing rules the pool out.
         PtVidmemRequest::Auto => pt_pool::AUTO_TARGET,
+        PtVidmemRequest::AutoGa100 => pt_pool::AUTO_GA100_TARGET,
     };
     let placebo = !mode.is_enabled() && rmapi_node::fb_carve_top_down_on(gpu_id);
     let chunk_mode = if placebo { PtVidmemMode::VidmemVolatile } else { mode };
@@ -3021,21 +3097,16 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     // exists, then write-combined ones through the pool's own mapping, before any page is used.
     let probe = nv_rs_uvm_bar1_store_probe() == 1;
     let hypervisor = auto && nv_rs_uvm_hypervisor_present();
-    // Auto under a hypervisor is 0 whatever a probe would read: without bar1_store_probe=1 it
-    // decides here, before any carve or BAR1 store. Only the fb_carve_top_down placebo is still
-    // carved and mapped, unprobed, below.
+    let rule = AutoRule::of(request, gpu_id);
+    // Auto under a hypervisor is 0 whatever a probe would read (and `uvm_pt_vidmem=4` on a chip
+    // but GA100): without bar1_store_probe=1 it decides here, before any carve or BAR1 store.
+    // Only the fb_carve_top_down placebo is still carved and mapped, unprobed, below.
     let mut decided = None;
-    if auto && !pt_pool::auto_probes(hypervisor, probe) {
-        let d = pt_pool_auto_report(gpu_id, hypervisor, pt_pool::AutoProbe::SKIPPED);
+    if auto && !rule.probes(hypervisor, probe) {
+        let d = pt_pool_auto_report_unprobed(gpu_id, hypervisor, rule, true);
         if !rmapi_node::fb_carve_top_down_on(gpu_id) {
             pt_pool_note_auto_off(&mut pools[slot], gpu_id, session);
-            nv_rs_gsp_diag(
-                PT_DIAG_POOL_CREATE,
-                u64::from(gpu_id),
-                0,
-                0,
-                0x100 | (u64::from(d.reasons) << 12),
-            );
+            nv_rs_gsp_diag(PT_DIAG_POOL_CREATE, u64::from(gpu_id), 0, 0, rule.diag_bits(d));
             return (0, PtVidmemMode::Off);
         }
         decided = Some(d);
@@ -3044,7 +3115,8 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
         rmapi_node::pt_pool_fb_alloc(gpu_id, pt_pool::PT_POOL_BYTES, pt_pool::PT_POOL_ALIGN)
     else {
         if auto {
-            pt_pool_auto_unprobed(gpu_id, hypervisor, session, &mut pools[slot], decided.is_some());
+            let reported = decided.is_some();
+            pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
         }
         return fail(3);
     };
@@ -3060,7 +3132,8 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     let Some(io_phys) = io_phys else {
         rmapi_node::pt_pool_fb_free(gpu_id, fb_base);
         if auto {
-            pt_pool_auto_unprobed(gpu_id, hypervisor, session, &mut pools[slot], decided.is_some());
+            let reported = decided.is_some();
+            pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
         }
         return fail(4);
     };
@@ -3074,7 +3147,8 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     if io.is_null() {
         rmapi_node::pt_pool_fb_free(gpu_id, fb_base);
         if auto {
-            pt_pool_auto_unprobed(gpu_id, hypervisor, session, &mut pools[slot], decided.is_some());
+            let reported = decided.is_some();
+            pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
         }
         return fail(5);
     }
@@ -3083,10 +3157,10 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     if auto {
         let decision = match decided {
             Some(d) => d,
-            None => pt_pool_auto_decide(gpu_id, hypervisor, io),
+            None => pt_pool_auto_decide(gpu_id, hypervisor, rule, io),
         };
         mode = decision.mode;
-        auto_bits = 0x100 | (u64::from(decision.reasons) << 12);
+        auto_bits = rule.diag_bits(decision);
         if !mode.is_enabled() && !rmapi_node::fb_carve_top_down_on(gpu_id) {
             // Sysmem page tables for this session: the chunk goes back, the slot remembers.
             nv_rs_uvm_pt_iounmap(io);
@@ -3125,7 +3199,9 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
 
 /// `uvm_pt_vidmem=3`: probes the fresh chunk mapped at `io` (`nv_rs_uvm_pt_probe_light`, which
 /// leaves it zeroed), applies `pt_pool::resolve_auto` and reports the decision (log line,
-/// diag 0x00a7 line 4, the `uvm_pt_vidmem_resolved` status).
+/// diag 0x00a7 line 4, the `uvm_pt_vidmem_resolved` status). `uvm_pt_vidmem=4`
+/// ([`AutoRule::MedianGa100`]): `nv_rs_uvm_pt_probe_rounds` (also leaving it zeroed) and
+/// `pt_pool::resolve_auto_median` instead ([`pt_pool_auto_median_report`]).
 ///
 /// # Safety
 /// Caller holds both locks (pool creation) and `io` maps the chunk no page was handed out of.
@@ -3133,8 +3209,24 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
 unsafe fn pt_pool_auto_decide(
     gpu_id: u32,
     hypervisor: bool,
+    rule: AutoRule,
     io: *mut c_void,
 ) -> pt_pool::AutoDecision {
+    if let AutoRule::MedianGa100 { ga100 } = rule {
+        let mut probe = pt_pool::MedianProbe {
+            ran: true,
+            skipped: false,
+            stores: pt_pool::AUTO_PROBE_STORES,
+            rounds_run: pt_pool::AUTO_MEDIAN_ROUNDS,
+            ..pt_pool::MedianProbe::NONE
+        };
+        probe.canary_ok = nv_rs_uvm_pt_probe_rounds(
+            io,
+            probe.round_ns.as_mut_ptr(),
+            pt_pool::AUTO_MEDIAN_ROUNDS,
+        ) == 1;
+        return pt_pool_auto_median_report(gpu_id, ga100, hypervisor, &probe);
+    }
     let mut best_ns = 0u64;
     let canary_ok = nv_rs_uvm_pt_probe_light(io, &mut best_ns) == 1;
     pt_pool_auto_report(
@@ -3150,12 +3242,13 @@ unsafe fn pt_pool_auto_decide(
     )
 }
 
-/// `uvm_pt_vidmem=3` when the session's chunk could not be carved or mapped (pool creation
-/// reasons 3 to 5): a decision of 0 as well (`auto_reason::NO_PROBE`, plus the hypervisor bit
-/// when it applies), reported as a probed one is, and remembered in slot `p` so that the
-/// session's later trees neither carve again nor leave `uvm_pt_vidmem_resolved` undecided.
-/// `reported`: the decision was taken and reported before the carve (a hypervisor without
-/// `bar1_store_probe=1`, whose placebo chunk then failed), so it is only remembered.
+/// `uvm_pt_vidmem=3` or `4` when the session's chunk could not be carved or mapped (pool
+/// creation reasons 3 to 5): a decision of 0 as well (`auto_reason::NO_PROBE`, plus the
+/// hypervisor bit when it applies), reported as a probed one is, and remembered in slot `p` so
+/// that the session's later trees neither carve again nor leave `uvm_pt_vidmem_resolved`
+/// undecided. `reported`: the decision was taken and reported before the carve (a hypervisor,
+/// or with `4` a chip but GA100, without `bar1_store_probe=1`, whose placebo chunk then
+/// failed), so it is only remembered.
 ///
 /// # Safety
 /// Caller holds both locks (pool creation); `p` holds no live pool.
@@ -3163,21 +3256,78 @@ unsafe fn pt_pool_auto_decide(
 unsafe fn pt_pool_auto_unprobed(
     gpu_id: u32,
     hypervisor: bool,
+    rule: AutoRule,
     session: u64,
     p: &mut VidPtPool,
     reported: bool,
 ) {
     if !reported {
-        let probe = pt_pool::AutoProbe {
-            ran: false,
-            skipped: false,
-            stores: 0,
-            best_ns: 0,
-            canary_ok: false,
-        };
-        pt_pool_auto_report(gpu_id, hypervisor, probe);
+        pt_pool_auto_report_unprobed(gpu_id, hypervisor, rule, false);
     }
     pt_pool_note_auto_off(p, gpu_id, session);
+}
+
+/// Reports an auto decision taken with no probe of a chunk: `skipped`, none was wanted
+/// ([`AutoRule::probes`] false: `auto_reason::SKIPPED`), else none could be had
+/// (`auto_reason::NO_PROBE`).
+///
+/// # Safety
+/// Caller holds both locks (pool creation).
+unsafe fn pt_pool_auto_report_unprobed(
+    gpu_id: u32,
+    hypervisor: bool,
+    rule: AutoRule,
+    skipped: bool,
+) -> pt_pool::AutoDecision {
+    match rule {
+        AutoRule::Fastest => {
+            let probe = pt_pool::AutoProbe {
+                ran: false,
+                skipped,
+                stores: 0,
+                best_ns: 0,
+                canary_ok: false,
+            };
+            pt_pool_auto_report(gpu_id, hypervisor, probe)
+        }
+        AutoRule::MedianGa100 { ga100 } => {
+            let probe = pt_pool::MedianProbe { skipped, ..pt_pool::MedianProbe::NONE };
+            pt_pool_auto_median_report(gpu_id, ga100, hypervisor, &probe)
+        }
+    }
+}
+
+/// Applies `pt_pool::resolve_auto_median` to `probe` and reports the `uvm_pt_vidmem=4`
+/// decision: the log line (which names `uvm_pt_vidmem_resolved=N`, the median and the fastest
+/// round), diag 0x00a7 line 6 and the `uvm_pt_vidmem_resolved` status.
+///
+/// # Safety
+/// Caller holds both locks (pool creation).
+unsafe fn pt_pool_auto_median_report(
+    gpu_id: u32,
+    ga100: bool,
+    hypervisor: bool,
+    probe: &pt_pool::MedianProbe,
+) -> pt_pool::AutoDecision {
+    let d = pt_pool::resolve_auto_median(ga100, hypervisor, probe);
+    let median = probe.median_ns();
+    let best = probe.best_ns();
+    let rounds = probe.rounds().len() as u32;
+    let stores = if rounds == 0 { 0 } else { probe.stores };
+    nv_rs_uvm_pt_auto_median_log(gpu_id, d.mode as u32, d.reasons, median, best, stores, rounds);
+    nv_rs_uvm_pt_vidmem_resolved_set(d.mode as u32);
+    nv_rs_gsp_diag(
+        PT_DIAG_PROBE,
+        (u64::from(gpu_id) << 32) | 6,
+        median,
+        best,
+        u64::from(d.mode as u32)
+            | (u64::from(d.reasons) << 8)
+            | (u64::from(probe.canary_ok as u32) << 24)
+            | (u64::from(hypervisor as u32) << 25)
+            | (u64::from(ga100 as u32) << 26),
+    );
+    d
 }
 
 /// Applies `pt_pool::resolve_auto` to `probe` and reports the decision: the log line, diag
@@ -6070,9 +6220,10 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    test_alloc_pt_page, test_auto_log, test_bar1_store_probe, test_carve_refused,
-    test_fake_carve_scrubber, test_fb_carve_top_down, test_gpu_bar1, test_hypervisor_present,
-    test_probe_light, test_probe_uc, test_probe_wc, test_pt_4k_sysmem, test_resolved_set,
+    test_alloc_pt_page, test_auto_log, test_auto_median_log, test_bar1_store_probe,
+    test_carve_refused, test_fake_carve_scrubber, test_fb_carve_top_down, test_gpu_bar1,
+    test_hypervisor_present, test_probe_light, test_probe_rounds, test_probe_uc, test_probe_wc,
+    test_pt_4k_sysmem, test_resolved_set,
     test_pt_io_flush, test_pt_io_read64, test_pt_io_write64, test_pt_io_write64_batch,
     test_pt_io_zero, test_pt_io_zero_qwords, test_pt_ioremap,
     test_pt_iounmap, test_pt_vidmem_mode, test_write64,
@@ -6618,6 +6769,10 @@ mod tests {
         ProbeLight,
         AutoLog(u32, u32),
         Resolved(u32),
+        /// The `uvm_pt_vidmem=4` probe of that many rounds.
+        ProbeRounds(u32),
+        /// A `uvm_pt_vidmem=4` decision: mode, reasons, median round ns.
+        AutoMedianLog(u32, u32, u64),
         /// `fb_carve_top_down` refused for the fake GPU: the `carve_refusal` reason.
         CarveRefused(u32),
     }
@@ -6633,6 +6788,8 @@ mod tests {
         hypervisor: bool,
         /// What the light probe reports: fastest round ns, canary result.
         light: (u64, bool),
+        /// What the `uvm_pt_vidmem=4` probe reports for each round (its canary is `light.1`).
+        rounds: [u64; pt_pool::AUTO_MEDIAN_ROUNDS as usize],
         /// The `uvm_pt_4k_sysmem` parameter.
         pt_4k_sysmem: u32,
         /// The fake GPU uses MMU v3 (a PDE4 root), else MMU v2.
@@ -6663,6 +6820,7 @@ mod tests {
         session: ENV_SESSION,
         hypervisor: false,
         light: (0, true),
+        rounds: [0; pt_pool::AUTO_MEDIAN_ROUNDS as usize],
         pt_4k_sysmem: 0,
         mmu_v3: false,
         carve_scrubber: ENV_CARVE_SCRUBBER,
@@ -6697,6 +6855,52 @@ mod tests {
             *best_ns = e.light.0;
         }
         i32::from(e.light.1)
+    }
+
+    /// The `uvm_pt_vidmem=4` probe on the fake mapping: reports the configured rounds and the
+    /// light probe's canary and, like the C probe, leaves its 8 pages zero.
+    pub(crate) fn test_probe_rounds(io: *mut c_void, round_ns: *mut u64, rounds: u32) -> i32 {
+        let mut e = env();
+        e.calls.push(EnvCall::ProbeRounds(rounds));
+        if io.is_null() || io as usize != e.buf || rounds == 0 || rounds > 8 {
+            return 0;
+        }
+        unsafe {
+            core::ptr::write_bytes(io as *mut u8, 0, 8 * 4096);
+            for i in 0..rounds as usize {
+                *round_ns.add(i) = e.rounds.get(i).copied().unwrap_or(0);
+            }
+        }
+        i32::from(e.light.1)
+    }
+
+    pub(crate) fn test_auto_median_log(
+        _gpu_id: u32,
+        mode: u32,
+        reasons: u32,
+        median_ns: u64,
+        best_ns: u64,
+        stores: u32,
+        rounds: u32,
+    ) {
+        // A probe's stores and rounds, or none at all (and no times) when nothing was probed,
+        // whether it could not be (NO_PROBE) or was not wanted (SKIPPED).
+        use pt_pool::auto_reason::{NO_PROBE, SKIPPED};
+        let unprobed = reasons & (NO_PROBE | SKIPPED) != 0;
+        if unprobed {
+            assert_eq!((stores, rounds, median_ns, best_ns), (0, 0, 0, 0));
+        } else {
+            assert_eq!((stores, rounds), (pt_pool::AUTO_PROBE_STORES, pt_pool::AUTO_MEDIAN_ROUNDS));
+            assert!(best_ns <= median_ns);
+        }
+        env().calls.push(EnvCall::AutoMedianLog(mode, reasons, median_ns));
+    }
+
+    /// `Some(family)` of the fake GPU's GSP-RM session while a FakeGpuEnv is live (the family
+    /// the `fb_carve_top_down` rule reads too); `None`: ask GSP state.
+    pub(crate) fn fake_gsp_family(gpu_id: u32) -> Option<Option<Family>> {
+        let e = env();
+        (e.on && gpu_id == ENV_GPU).then_some(e.carve_scrubber.1)
     }
 
     pub(crate) fn test_auto_log(_gpu_id: u32, mode: u32, reasons: u32, best_ns: u64, stores: u32) {
@@ -6845,6 +7049,7 @@ mod tests {
             e.session = ENV_SESSION;
             e.hypervisor = false;
             e.light = (0, true);
+            e.rounds = [0; pt_pool::AUTO_MEDIAN_ROUNDS as usize];
             e.pt_4k_sysmem = 0;
             e.mmu_v3 = false;
             e.carve_scrubber = ENV_CARVE_SCRUBBER;
@@ -6867,10 +7072,22 @@ mod tests {
             env().carve = on;
         }
 
+        /// The host and its BAR1 stores: every `uvm_pt_vidmem=4` round reads `best_ns` too.
         fn set_host(&self, hypervisor: bool, best_ns: u64, canary_ok: bool) {
             let mut e = env();
             e.hypervisor = hypervisor;
             e.light = (best_ns, canary_ok);
+            e.rounds = [best_ns; pt_pool::AUTO_MEDIAN_ROUNDS as usize];
+        }
+
+        /// The `uvm_pt_vidmem=4` rounds, in ns per store.
+        fn set_rounds(&self, per_store: [u64; pt_pool::AUTO_MEDIAN_ROUNDS as usize]) {
+            env().rounds = per_store.map(|ns| ns * STORES);
+        }
+
+        /// The chip family of the fake GPU's GSP-RM session (the carve rule reads it too).
+        fn set_family(&self, family: Option<Family>) {
+            env().carve_scrubber.1 = family;
         }
 
         fn set_session(&self, session: u64) {
@@ -10293,6 +10510,188 @@ u32 nv_rs_rmapi_os_alloc_pages(")
         }
     }
 
+    /// `uvm_pt_vidmem=4` on bare-metal GA100: the fresh chunk is probed with
+    /// `AUTO_MEDIAN_ROUNDS` rounds and the median decides (the plan's {5,6,60}: 6 ns, mode 1);
+    /// one log line naming `uvm_pt_vidmem_resolved=1`, diag 0x00a7 line 6, the status, and the
+    /// session's later trees get the pool without a new probe.
+    #[test]
+    fn auto_ga100_on_bare_metal_ga100_keeps_the_pool_in_mode_1_on_the_median() {
+        let _g = RealPtGuard::start();
+        let env = FakeGpuEnv::start(4, 0);
+        env.set_host(false, STORES * 7, true);
+        env.set_rounds([5, 60, 6, 5, 70]);
+        rmapi_node::test_trace::clear_diags();
+        assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (ENV_SESSION, PtVidmemMode::VidmemVolatile));
+        let p = env.slot().unwrap();
+        let fb = p.fb_base;
+        assert!(!p.io.is_null() && p.mode == PtVidmemMode::VidmemVolatile && !p.auto_off);
+        assert_eq!(
+            env.calls(),
+            [
+                EnvCall::Ioremap(ENV_BAR1_PHYS + fb),
+                EnvCall::ProbeRounds(pt_pool::AUTO_MEDIAN_ROUNDS),
+                EnvCall::AutoMedianLog(1, 0, STORES * 6),
+                EnvCall::Resolved(1),
+            ]
+        );
+        let diags = rmapi_node::test_trace::take_diags();
+        assert!(diags.contains(&(PT_DIAG_POOL_CREATE, u64::from(ENV_GPU), fb, pt_pool::PT_POOL_BYTES, 0x201)));
+        let d = 1 | (1u64 << 24) | (1u64 << 26);
+        assert!(diags.contains(&(PT_DIAG_PROBE, (u64::from(ENV_GPU) << 32) | 6, STORES * 6, STORES * 5, d)));
+        assert!(diags.iter().all(|d| !(d.0 == PT_DIAG_PROBE && d.1 & 0xffff == 4)), "no mode-3 line");
+        // The session's later trees get the pool without a new probe.
+        assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (ENV_SESSION, PtVidmemMode::VidmemVolatile));
+        assert_eq!(env.calls().len(), 4);
+        unsafe { nv_rs_uvm_pt_pool_shutdown_locked(ENV_GPU) };
+        assert_eq!(env.fb_allocs(), 0);
+    }
+
+    /// `uvm_pt_vidmem=4` on bare-metal GA100 resolves to 0 when the median round is over 20 ns
+    /// per store (the plan's {18,25,26}: 25 ns, though its fastest round, 18 ns, is what mode 3
+    /// would take) or the canary fails; the chunk goes back. Exactly 20 ns keeps the pool.
+    #[test]
+    fn auto_ga100_resolves_0_on_a_slow_median_or_a_failed_canary() {
+        use pt_pool::auto_reason::{CANARY, SLOW_STORE};
+        for (rounds, canary, reasons, median) in [
+            ([18, 25, 26, 25, 18], true, SLOW_STORE, 25),
+            ([7, 6, 6, 9, 6], false, CANARY, 6),
+            ([5, 21, 6, 21, 21], true, SLOW_STORE, 21),
+        ] {
+            let _g = RealPtGuard::start();
+            let env = FakeGpuEnv::start(4, 0);
+            env.set_host(false, STORES * 5, canary);
+            env.set_rounds(rounds);
+            rmapi_node::test_trace::clear_diags();
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off), "{rounds:?}");
+            let calls = env.calls();
+            assert_eq!(calls[1..3], [EnvCall::ProbeRounds(5), EnvCall::AutoMedianLog(0, reasons, STORES * median)]);
+            assert_eq!(calls[3..], [EnvCall::Resolved(0), EnvCall::Iounmap]);
+            assert_eq!(env.fb_allocs(), 0, "the chunk goes back");
+            let p = env.slot().unwrap();
+            assert!(p.io.is_null() && p.auto_off && p.session == ENV_SESSION);
+            let diags = rmapi_node::test_trace::take_diags();
+            let line = diags.iter().find(|d| d.0 == PT_DIAG_POOL_CREATE).unwrap();
+            assert_eq!((line.3, line.4), (0, 0x200 | (u64::from(reasons) << 12)));
+            // Later trees of the session: sysmem, quietly, no second probe or chunk.
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off));
+            assert_eq!(env.calls().len(), calls.len());
+        }
+        let _g = RealPtGuard::start();
+        let env = FakeGpuEnv::start(4, 0);
+        env.set_host(false, STORES * 20, true);
+        assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (ENV_SESSION, PtVidmemMode::VidmemVolatile));
+        assert!(env.calls().contains(&EnvCall::AutoMedianLog(1, 0, STORES * 20)));
+    }
+
+    /// `uvm_pt_vidmem=4` on any non-GA100 chip (e.g. GB202 in a VM hiding the hypervisor bit
+    /// even when a single round reads under 20 ns) is 0 before any carve: no chunk, no
+    /// mapping, no BAR1 store, one decision line per session. With `bar1_store_probe=1` it is
+    /// measured all the same and still 0. Under a hypervisor a GA100 is 0 unprobed as well.
+    #[test]
+    fn auto_ga100_on_gb202_or_a_guest_decides_0_without_a_chunk() {
+        use pt_pool::auto_reason::{HYPERVISOR, NOT_GA100, SKIPPED};
+        for (family, hypervisor, reasons) in [
+            (Some(Family::Gb20x), false, NOT_GA100 | SKIPPED),
+            (None, false, NOT_GA100 | SKIPPED),
+            (Some(Family::Ga10x), false, NOT_GA100 | SKIPPED),
+            (Some(Family::Gb20x), true, HYPERVISOR | NOT_GA100 | SKIPPED),
+            (Some(Family::Ga100), true, HYPERVISOR | SKIPPED),
+        ] {
+            let _g = RealPtGuard::start();
+            let env = FakeGpuEnv::start(4, 0);
+            env.set_family(family);
+            env.set_host(hypervisor, STORES * 17, true);
+            let touched = env.touched_end();
+            rmapi_node::test_trace::clear_diags();
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off), "{family:?}");
+            let calls = env.calls();
+            assert_eq!(calls, [EnvCall::AutoMedianLog(0, reasons, 0), EnvCall::Resolved(0)], "{family:?}");
+            assert_eq!((env.fb_allocs(), env.touched_end()), (0, touched), "nothing was carved");
+            let p = env.slot().unwrap();
+            assert!(p.io.is_null() && p.auto_off && p.session == ENV_SESSION && p.fb_base == 0);
+            let diags = rmapi_node::test_trace::take_diags();
+            assert!(diags.contains(&(PT_DIAG_POOL_CREATE, u64::from(ENV_GPU), 0, 0, 0x200 | (u64::from(reasons) << 12))));
+            let ga100 = u64::from(family == Some(Family::Ga100));
+            let d = (u64::from(reasons) << 8) | (u64::from(hypervisor) << 25) | (ga100 << 26);
+            assert!(diags.contains(&(PT_DIAG_PROBE, (u64::from(ENV_GPU) << 32) | 6, 0, 0, d)), "{diags:?}");
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off));
+            assert_eq!(env.calls().len(), calls.len());
+            assert!(rmapi_node::test_trace::take_diags().is_empty());
+        }
+        // bar1_store_probe=1 measures a GB202 anyway: carved, probed, still 0, the chunk goes.
+        let _g = RealPtGuard::start();
+        let env = FakeGpuEnv::start(4, 1);
+        env.set_family(Some(Family::Gb20x));
+        env.set_host(false, STORES * 17, true);
+        assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off));
+        let calls = env.calls();
+        assert!(matches!(calls[..2], [EnvCall::ProbeUc(a), EnvCall::Ioremap(b)] if a == b));
+        assert_eq!(
+            calls[2..],
+            [
+                EnvCall::ProbeWc(true),
+                EnvCall::ProbeRounds(5),
+                EnvCall::AutoMedianLog(0, NOT_GA100, STORES * 17),
+                EnvCall::Resolved(0),
+                EnvCall::Iounmap
+            ]
+        );
+        assert_eq!(env.fb_allocs(), 0);
+    }
+
+    /// `uvm_pt_vidmem=4` when the session's chunk cannot be had (reason 3, 4 or 5): 0 with
+    /// `NO_PROBE`, logged once and remembered for the session, as with `3`.
+    #[test]
+    fn auto_ga100_without_a_chunk_decides_0_once_per_session() {
+        use pt_pool::auto_reason::NO_PROBE;
+        let mb = 1u64 << 20;
+        for reason in [3u64, 4, 5] {
+            let _g = RealPtGuard::start();
+            let env = FakeGpuEnv::start(4, 0);
+            env.set_host(false, STORES * 5, true);
+            match reason {
+                3 => assert!(unsafe { rmapi_node::test_fb_seed(ENV_GPU, 0, 8 * mb - 1) }),
+                4 => env.set_bar1_size(mb),
+                _ => env.set_map_ok(false),
+            }
+            rmapi_node::test_trace::clear_diags();
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off), "reason {reason}");
+            let calls = env.calls();
+            assert!(calls.ends_with(&[EnvCall::AutoMedianLog(0, NO_PROBE, 0), EnvCall::Resolved(0)]), "{calls:?}");
+            assert!(!calls.contains(&EnvCall::ProbeRounds(5)) && !calls.contains(&EnvCall::ProbeLight));
+            assert_eq!(env.fb_allocs(), 0);
+            let p = env.slot().expect("slot");
+            assert!(p.io.is_null() && p.auto_off);
+            let diags = rmapi_node::test_trace::take_diags();
+            assert!(diags.contains(&(PT_DIAG_POOL_CREATE, u64::from(ENV_GPU), 0, 0, 0x8000_0000 | reason)));
+            assert_eq!(diags.iter().filter(|d| d.0 == PT_DIAG_PROBE).count(), 1);
+            assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off));
+            assert_eq!(env.calls().len(), calls.len());
+        }
+    }
+
+    /// `uvm_pt_vidmem=4` resolved to 0 on GA100 with `fb_carve_top_down=1` keeps the chunk as
+    /// the placebo (0x10 | 0x200 | reasons << 12), like `3` does.
+    #[test]
+    fn auto_ga100_resolved_to_0_with_the_carve_control_keeps_the_placebo() {
+        use pt_pool::auto_reason::SLOW_STORE;
+        let _g = RealPtGuard::start();
+        let env = FakeGpuEnv::start(4, 0);
+        env.set_carve(true);
+        env.set_host(false, STORES * 30, true);
+        rmapi_node::test_trace::clear_diags();
+        assert_eq!(unsafe { pt_pool_ensure(ENV_GPU) }, (0, PtVidmemMode::Off));
+        let p = env.slot().unwrap();
+        assert!(!p.io.is_null() && p.mode == PtVidmemMode::Off && !p.auto_off);
+        let fb = p.fb_base;
+        assert_eq!(fb, ENV_REGION_TOP - pt_pool::PT_POOL_BYTES);
+        let diags = rmapi_node::test_trace::take_diags();
+        let line = diags.iter().find(|d| d.0 == PT_DIAG_POOL_CREATE).unwrap();
+        assert_eq!(*line, (PT_DIAG_POOL_CREATE, u64::from(ENV_GPU), fb, pt_pool::PT_POOL_BYTES, 0x10 | 0x200 | (u64::from(SLOW_STORE) << 12)));
+        unsafe { nv_rs_uvm_pt_pool_shutdown_locked(ENV_GPU) };
+        assert_eq!((env.calls().last(), env.fb_allocs()), (Some(&EnvCall::Iounmap), 0));
+    }
+
     /// `fb_carve_top_down` applies only to a GPU with the copy-engine scrubber whose FB region
     /// lies inside BAR1. Elsewhere the kernel chunks stay bottom up (so does the unload walk's
     /// bound), no placebo is made at `uvm_pt_vidmem=0`, the pool chunk of `uvm_pt_vidmem=1` is
@@ -10452,7 +10851,7 @@ u32 nv_rs_rmapi_os_alloc_pages(")
     /// where it does not hold, and does make one (a pool or the placebo) where it holds.
     #[test]
     fn pool_creation_happens_only_where_the_c_teardown_gate_retires_it() {
-        for raw in [0u32, 1, 2, pt_pool::PT_VIDMEM_AUTO, 4, 9, u32::MAX] {
+        for raw in [0u32, 1, 2, pt_pool::PT_VIDMEM_AUTO, pt_pool::PT_VIDMEM_AUTO_GA100, 5, 9, u32::MAX] {
             for carve in [false, true] {
                 let _g = RealPtGuard::start();
                 let env = FakeGpuEnv::start(raw, 0);

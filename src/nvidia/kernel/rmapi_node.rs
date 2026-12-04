@@ -22942,6 +22942,10 @@ mod two_session_gr_tests {
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_vidmem_resolved_set(mode: u32) { crate::uvm_node::test_resolved_set(mode) }
     #[no_mangle]
+    extern "C" fn nv_rs_uvm_pt_probe_rounds(io: *mut c_void, round_ns: *mut u64, rounds: u32) -> i32 { crate::uvm_node::test_probe_rounds(io, round_ns, rounds) }
+    #[no_mangle]
+    extern "C" fn nv_rs_uvm_pt_auto_median_log(gpu_id: u32, mode: u32, reasons: u32, median_ns: u64, best_ns: u64, stores: u32, rounds: u32) { crate::uvm_node::test_auto_median_log(gpu_id, mode, reasons, median_ns, best_ns, stores, rounds) }
+    #[no_mangle]
     extern "C" fn nv_rs_uvm_bar1_store_probe() -> u32 { crate::uvm_node::test_bar1_store_probe() }
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_bar1_probe_uc(phys: u64) { crate::uvm_node::test_probe_uc(phys) }

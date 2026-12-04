@@ -17,6 +17,11 @@
 //!   by [`resolve_auto`] (0 under a hypervisor, on a slow BAR1 store or a failed canary). Under
 //!   a hypervisor nothing is carved or probed for it unless `bar1_store_probe=1`
 //!   ([`auto_probes`]).
+//! - `4` ([`PtVidmemRequest::AutoGa100`]): as `3`, chosen by [`resolve_auto_median`]: `1` only on
+//!   bare-metal GA100 whose median BAR1 store round is at most [`AUTO_MAX_STORE_NS`] per store,
+//!   else `0` (any other chip, GB202 included, even when a hypervisor hides its CPUID bit).
+//!   Only GA100 on bare metal is carved and probed unless `bar1_store_probe=1`
+//!   ([`auto_median_probes`]).
 //!
 //! With `uvm_pt_4k_sysmem=1` ([`page_from_pool`]) a pool tree keeps its 4 KiB leaf tables and
 //! its split tables (made when a 2 MiB or 512 MiB leaf is split) in sysmem, and only its other
@@ -78,13 +83,18 @@ impl PtVidmemMode {
 /// Raw `uvm_pt_vidmem` value of the auto mode.
 pub const PT_VIDMEM_AUTO: u32 = 3;
 
+/// Raw `uvm_pt_vidmem` value of the bare-metal GA100 median auto mode.
+pub const PT_VIDMEM_AUTO_GA100: u32 = 4;
+
 /// What the `uvm_pt_vidmem` module parameter asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtVidmemRequest {
-    /// `0`, `1` or `2`: that mode, exactly as before (values above `3` decode to `Off`).
+    /// `0`, `1` or `2`: that mode, exactly as before (values above `4` decode to `Off`).
     Fixed(PtVidmemMode),
     /// `3`: [`resolve_auto`] picks the mode once per GPU session, at pool creation.
     Auto,
+    /// `4`: [`resolve_auto_median`] picks the mode once per GPU session, at pool creation.
+    AutoGa100,
 }
 
 impl PtVidmemRequest {
@@ -92,9 +102,17 @@ impl PtVidmemRequest {
     pub const fn from_param(raw: u32) -> Self {
         if raw == PT_VIDMEM_AUTO {
             Self::Auto
+        } else if raw == PT_VIDMEM_AUTO_GA100 {
+            Self::AutoGa100
         } else {
             Self::Fixed(PtVidmemMode::from_param(raw))
         }
+    }
+
+    /// `3` or `4`: the mode is decided at pool creation.
+    #[inline]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoGa100)
     }
 }
 
@@ -174,7 +192,10 @@ pub mod auto_reason {
     pub const SLOW_STORE: u32 = 1 << 3;
     /// Not probed by design ([`super::AutoProbe::SKIPPED`]): under a hypervisor without
     /// `bar1_store_probe=1` no chunk is carved and no BAR1 store is made for the decision.
+    /// With `uvm_pt_vidmem=4`, also on any chip but GA100 ([`super::auto_median_probes`]).
     pub const SKIPPED: u32 = 1 << 4;
+    /// `uvm_pt_vidmem=4` only: the GPU's GSP-RM session is not GA100.
+    pub const NOT_GA100: u32 = 1 << 5;
 }
 
 /// Whether the auto mode carves and probes a chunk before it decides: always on bare metal;
@@ -229,20 +250,156 @@ pub const fn resolve_auto(hypervisor: bool, probe: AutoProbe) -> AutoDecision {
     }
 }
 
-/// `uvm_pt_vidmem_resolved` at module load: the explicit mode (values above `3` read `0`); for
-/// auto, `0` under a hypervisor (known before any probe), else [`PT_VIDMEM_AUTO`] until the
-/// first pool decision of the load replaces it. The module sets that value in C, before any
-/// Rust runs (`nv_rs_uvm_pt_resolved_at_load`, kernel-open/nvidia/uvm_pt_mode.h);
+/// Timed rounds of the `uvm_pt_vidmem=4` probe (each [`AUTO_PROBE_STORES`] stores); their
+/// median counts ([`median_round_ns`]), so one preempted or one lucky round decides nothing.
+pub const AUTO_MEDIAN_ROUNDS: u32 = 5;
+/// The mode `uvm_pt_vidmem=4` picks when nothing rules the pool out: stock-faithful `VOL=1`.
+pub const AUTO_GA100_TARGET: PtVidmemMode = PtVidmemMode::VidmemVolatile;
+
+/// The `uvm_pt_vidmem=4` BAR1 probe of a fresh pool chunk: every round's time, then the
+/// canary of [`AutoProbe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MedianProbe {
+    /// A chunk was allocated and mapped, and the probe ran on it.
+    pub ran: bool,
+    /// Not probed by design ([`auto_median_probes`]), as opposed to no chunk to probe.
+    pub skipped: bool,
+    /// Stores in each timed round.
+    pub stores: u32,
+    /// ns of each round, closed by a write-combining drain and a BAR1 read-back; the first
+    /// `rounds_run` count.
+    pub round_ns: [u64; AUTO_MEDIAN_ROUNDS as usize],
+    /// Rounds timed (at most [`AUTO_MEDIAN_ROUNDS`]).
+    pub rounds_run: u32,
+    /// A pattern written through the mapping read back unchanged.
+    pub canary_ok: bool,
+}
+
+impl MedianProbe {
+    /// The probe [`auto_median_probes`] leaves out: nothing carved, written or timed.
+    pub const SKIPPED: Self = Self {
+        ran: false,
+        skipped: true,
+        stores: 0,
+        round_ns: [0; AUTO_MEDIAN_ROUNDS as usize],
+        rounds_run: 0,
+        canary_ok: false,
+    };
+
+    /// No probe result: no chunk, no BAR1 window or no mapping.
+    pub const NONE: Self = Self { skipped: false, ..Self::SKIPPED };
+
+    /// The rounds that were timed.
+    #[inline]
+    pub fn rounds(&self) -> &[u64] {
+        let n = (self.rounds_run as usize).min(self.round_ns.len());
+        &self.round_ns[..n]
+    }
+
+    /// Median round in ns ([`median_round_ns`]); 0 without a timed round.
+    #[inline]
+    pub fn median_ns(&self) -> u64 {
+        median_round_ns(self.rounds()).unwrap_or(0)
+    }
+
+    /// Fastest round in ns; 0 without a timed round.
+    #[inline]
+    pub fn best_ns(&self) -> u64 {
+        let mut best = None;
+        for &ns in self.rounds() {
+            best = Some(best.map_or(ns, |b: u64| b.min(ns)));
+        }
+        best.unwrap_or(0)
+    }
+}
+
+/// Median of `rounds`, the upper one of an even count (the slower, so the 20 ns line is never
+/// met by averaging down); `None` for no rounds. No sort and no indexing: for each value, how
+/// many lie below it and how many equal it say whether it holds rank `len / 2`.
+#[inline]
+pub fn median_round_ns(rounds: &[u64]) -> Option<u64> {
+    let rank = rounds.len() / 2;
+    for &x in rounds {
+        let mut below = 0usize;
+        let mut equal = 0usize;
+        for &y in rounds {
+            if y < x {
+                below += 1;
+            } else if y == x {
+                equal += 1;
+            }
+        }
+        if below <= rank && rank < below + equal {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// Whether `uvm_pt_vidmem=4` carves and probes a chunk before it decides: on bare-metal GA100;
+/// elsewhere (a hypervisor, or any other chip, which decide `0` anyway) only with
+/// `bar1_store_probe=1`, so non-GA100 chips make no 16 MiB carve and no BAR1 store for it.
+#[inline]
+pub const fn auto_median_probes(ga100: bool, hypervisor: bool, bar1_store_probe: bool) -> bool {
+    (ga100 && !hypervisor) || bar1_store_probe
+}
+
+/// The `uvm_pt_vidmem=4` rule: [`AUTO_GA100_TARGET`] only on bare-metal
+/// GA100 (`ga100`: the GPU's GSP-RM session is GA100) whose canary read back and whose median
+/// round ([`median_round_ns`]) is at most [`AUTO_MAX_STORE_NS`] per store; else `Off`. The chip
+/// check keeps non-GA100 GPUs at `0` even where a hypervisor bit is hidden and a round reads
+/// under 20 ns. Every reason that applies is reported, as by [`resolve_auto`].
+#[inline]
+pub fn resolve_auto_median(ga100: bool, hypervisor: bool, probe: &MedianProbe) -> AutoDecision {
+    let mut reasons = 0u32;
+    if hypervisor {
+        reasons |= auto_reason::HYPERVISOR;
+    }
+    if !ga100 {
+        reasons |= auto_reason::NOT_GA100;
+    }
+    match median_round_ns(probe.rounds()) {
+        Some(median) if probe.ran && probe.stores != 0 => {
+            if !probe.canary_ok {
+                reasons |= auto_reason::CANARY;
+            }
+            if median > AUTO_MAX_STORE_NS * probe.stores as u64 {
+                reasons |= auto_reason::SLOW_STORE;
+            }
+        }
+        _ => {
+            reasons |= if probe.skipped && !probe.ran {
+                auto_reason::SKIPPED
+            } else {
+                auto_reason::NO_PROBE
+            };
+        }
+    }
+    AutoDecision {
+        mode: if reasons == 0 {
+            AUTO_GA100_TARGET
+        } else {
+            PtVidmemMode::Off
+        },
+        reasons,
+    }
+}
+
+/// `uvm_pt_vidmem_resolved` at module load: the explicit mode (values above `4` read `0`); for
+/// auto (`3` or `4`), `0` under a hypervisor (known before any probe), else the raw value
+/// ([`PT_VIDMEM_AUTO`] or [`PT_VIDMEM_AUTO_GA100`]) until the first pool decision of the load
+/// replaces it (with `4`, the chip is known only then). The module sets that value in C, before
+/// any Rust runs (`nv_rs_uvm_pt_resolved_at_load`, kernel-open/nvidia/uvm_pt_mode.h);
 /// tests/uvm-pt-mode holds the two rules together.
 #[inline]
 pub const fn resolved_at_load(raw: u32, hypervisor: bool) -> u32 {
     match PtVidmemRequest::from_param(raw) {
         PtVidmemRequest::Fixed(mode) => mode as u32,
-        PtVidmemRequest::Auto => {
+        PtVidmemRequest::Auto | PtVidmemRequest::AutoGa100 => {
             if hypervisor {
                 0
             } else {
-                PT_VIDMEM_AUTO
+                raw
             }
         }
     }
@@ -515,11 +672,19 @@ mod tests {
             PtVidmemRequest::Fixed(PtVidmemMode::VidmemL2Cached)
         );
         assert_eq!(PtVidmemRequest::from_param(3), PtVidmemRequest::Auto);
-        for raw in [4u32, 7, 0x100, u32::MAX] {
+        assert_eq!(PtVidmemRequest::from_param(4), PtVidmemRequest::AutoGa100);
+        assert_eq!(PT_VIDMEM_AUTO_GA100, 4);
+        for raw in [5u32, 7, 0x100, u32::MAX] {
             assert_eq!(PtVidmemRequest::from_param(raw), PtVidmemRequest::Fixed(PtVidmemMode::Off));
         }
-        // The plain mode decode is unchanged: 3 is not a mode of its own.
+        // The plain mode decode is unchanged: 3 and 4 are not modes of their own.
         assert_eq!(PtVidmemMode::from_param(3), PtVidmemMode::Off);
+        assert_eq!(PtVidmemMode::from_param(4), PtVidmemMode::Off);
+        for raw in [0u32, 1, 2, 5, u32::MAX] {
+            assert!(!PtVidmemRequest::from_param(raw).is_auto(), "raw {raw}");
+        }
+        assert!(PtVidmemRequest::from_param(3).is_auto());
+        assert!(PtVidmemRequest::from_param(4).is_auto());
     }
 
     #[test]
@@ -626,11 +791,11 @@ mod tests {
     #[test]
     fn a_pool_can_exist_with_a_vram_mode_auto_or_the_carve_placebo() {
         for carve in [false, true] {
-            for raw in [1u32, 2, PT_VIDMEM_AUTO] {
+            for raw in [1u32, 2, PT_VIDMEM_AUTO, PT_VIDMEM_AUTO_GA100] {
                 assert!(pool_possible(raw, carve), "raw {raw} carve {carve}");
             }
         }
-        for raw in [0u32, 4, 7, 0x100, u32::MAX] {
+        for raw in [0u32, 5, 7, 0x100, u32::MAX] {
             assert!(!pool_possible(raw, false), "raw {raw}: sysmem page tables, no pool");
             assert!(pool_possible(raw, true), "raw {raw}: the fb_carve_top_down placebo");
         }
@@ -646,6 +811,149 @@ mod tests {
         }
         assert_eq!(resolved_at_load(3, true), 0, "auto under a hypervisor is known at load");
         assert_eq!(resolved_at_load(3, false), PT_VIDMEM_AUTO, "bare metal waits for the probe");
+        assert_eq!(resolved_at_load(4, true), 0, "a hypervisor rules 4 out at load as well");
+        assert_eq!(resolved_at_load(4, false), PT_VIDMEM_AUTO_GA100, "the chip is known later");
+        for hyp in [false, true] {
+            assert_eq!(resolved_at_load(5, hyp), 0);
+        }
+    }
+
+    /// Per-store ns of each round, scaled to round totals of [`AUTO_PROBE_STORES`] stores.
+    fn rounds_of(per_store: &[u64]) -> MedianProbe {
+        let s = u64::from(AUTO_PROBE_STORES);
+        let mut p = MedianProbe {
+            ran: true,
+            skipped: false,
+            stores: AUTO_PROBE_STORES,
+            round_ns: [0; AUTO_MEDIAN_ROUNDS as usize],
+            rounds_run: per_store.len() as u32,
+            canary_ok: true,
+        };
+        for (slot, ns) in p.round_ns.iter_mut().zip(per_store) {
+            *slot = ns * s;
+        }
+        p
+    }
+
+    #[test]
+    fn median_is_the_middle_round_and_the_upper_middle_of_an_even_count() {
+        assert_eq!(median_round_ns(&[]), None);
+        assert_eq!(median_round_ns(&[9]), Some(9));
+        assert_eq!(median_round_ns(&[5, 6, 60]), Some(6));
+        assert_eq!(median_round_ns(&[60, 5, 6]), Some(6));
+        assert_eq!(median_round_ns(&[18, 25, 26]), Some(25));
+        assert_eq!(median_round_ns(&[7, 7, 7]), Some(7));
+        assert_eq!(median_round_ns(&[7, 99, 7]), Some(7));
+        assert_eq!(median_round_ns(&[99, 7, 99]), Some(99));
+        assert_eq!(median_round_ns(&[1, 2, 3, 4]), Some(3), "upper middle of four");
+        assert_eq!(median_round_ns(&[4, 3, 2, 1]), Some(3));
+        assert_eq!(median_round_ns(&[6, 7, 500, 900, 6]), Some(7), "two slow rounds of five");
+        assert_eq!(median_round_ns(&[u64::MAX, 0, u64::MAX]), Some(u64::MAX));
+        // Agrees with a sort on every ordering of a few multisets.
+        for set in [[1u64, 2, 3, 4, 5], [5, 5, 1, 1, 3], [0, 0, 0, 9, 9], [8, 1, 8, 1, 8]] {
+            let mut sorted = set;
+            sorted.sort_unstable();
+            let mut perm = set;
+            for i in 0..set.len() {
+                perm.rotate_left(1);
+                if i % 2 == 1 {
+                    perm.swap(0, 3);
+                }
+                assert_eq!(median_round_ns(&perm), Some(sorted[2]), "{perm:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_ga100_resolves_on_the_median_round() {
+        use auto_reason::{CANARY, HYPERVISOR, NOT_GA100, NO_PROBE, SKIPPED, SLOW_STORE};
+        // The plan's rounds: {5,6,60} ns per store is median 6: 1. {18,25,26} is median 25: 0.
+        let fast = resolve_auto_median(true, false, &rounds_of(&[5, 6, 60]));
+        assert_eq!(fast, AutoDecision { mode: PtVidmemMode::VidmemVolatile, reasons: 0 });
+        assert_eq!(AUTO_GA100_TARGET, PtVidmemMode::VidmemVolatile);
+        let slow = resolve_auto_median(true, false, &rounds_of(&[18, 25, 26]));
+        assert_eq!(slow, AutoDecision { mode: PtVidmemMode::Off, reasons: SLOW_STORE });
+        // The fastest-round rule of 3 would take {18,25,26} (18 ns): the median does not.
+        let s = u64::from(AUTO_PROBE_STORES);
+        let best18 = AutoProbe { ran: true, skipped: false, stores: AUTO_PROBE_STORES, best_ns: 18 * s, canary_ok: true };
+        assert_eq!(resolve_auto(false, best18).mode, AUTO_TARGET);
+        // A canary failure rules the pool out however fast the rounds were.
+        let bad = resolve_auto_median(true, false, &MedianProbe { canary_ok: false, ..rounds_of(&[5, 6, 7]) });
+        assert_eq!(bad, AutoDecision { mode: PtVidmemMode::Off, reasons: CANARY });
+        // A non-GA100 GPU (e.g. GB202) stays 0 however fast, even with hypervisor bit hidden.
+        let gb202 = resolve_auto_median(false, false, &rounds_of(&[17, 18, 18]));
+        assert_eq!(gb202, AutoDecision { mode: PtVidmemMode::Off, reasons: NOT_GA100 });
+        // A hypervisor is 0 as well.
+        let hv = resolve_auto_median(true, true, &rounds_of(&[5, 5, 5]));
+        assert_eq!((hv.mode, hv.reasons), (PtVidmemMode::Off, HYPERVISOR));
+        // The 20 ns line on the median: exactly 20 keeps the pool, above it does not.
+        assert_eq!(resolve_auto_median(true, false, &rounds_of(&[1, 20, 99])).mode, AUTO_GA100_TARGET);
+        let s = u64::from(AUTO_PROBE_STORES);
+        let mut over = rounds_of(&[1, 20, 99]);
+        over.round_ns[1] = 20 * s + 1;
+        assert_eq!(resolve_auto_median(true, false, &over).reasons, SLOW_STORE);
+        // Five rounds, two of them preempted: still the pool.
+        assert_eq!(resolve_auto_median(true, false, &rounds_of(&[7, 900, 7, 7, 400])).mode, AUTO_GA100_TARGET);
+        // Three of five slow: 0.
+        assert_eq!(resolve_auto_median(true, false, &rounds_of(&[7, 900, 21, 7, 400])).reasons, SLOW_STORE);
+        // No probe result, a probe of no stores or of no rounds: NO_PROBE. Left out: SKIPPED.
+        assert_eq!(resolve_auto_median(true, false, &MedianProbe::NONE).reasons, NO_PROBE);
+        assert_eq!(resolve_auto_median(true, false, &MedianProbe { stores: 0, ..rounds_of(&[5]) }).reasons, NO_PROBE);
+        assert_eq!(resolve_auto_median(true, false, &rounds_of(&[])).reasons, NO_PROBE);
+        let gb202_unprobed = resolve_auto_median(false, false, &MedianProbe::SKIPPED);
+        assert_eq!(gb202_unprobed, AutoDecision { mode: PtVidmemMode::Off, reasons: NOT_GA100 | SKIPPED });
+        assert_eq!(
+            resolve_auto_median(true, true, &MedianProbe::SKIPPED).reasons,
+            HYPERVISOR | SKIPPED
+        );
+        // reasons is non-zero exactly when the mode is Off, and at most one of NO_PROBE and
+        // SKIPPED, exactly when nothing was timed.
+        for ga100 in [false, true] {
+            for hyp in [false, true] {
+                for ran in [false, true] {
+                    for skipped in [false, true] {
+                        for canary in [false, true] {
+                            for per in [[5u64, 6, 60], [18, 25, 26], [0, 0, 0]] {
+                                let p = MedianProbe { ran, skipped, canary_ok: canary, ..rounds_of(&per) };
+                                let d = resolve_auto_median(ga100, hyp, &p);
+                                assert_eq!(d.mode == PtVidmemMode::Off, d.reasons != 0);
+                                let unprobed = d.reasons & (NO_PROBE | SKIPPED);
+                                assert_eq!(unprobed != 0, !ran);
+                                assert!(unprobed.count_ones() <= 1);
+                                assert_eq!(d.reasons & NOT_GA100 != 0, !ga100);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn median_probe_reports_median_best_and_only_rounds_run() {
+        let p = rounds_of(&[9, 6, 60]);
+        let s = u64::from(AUTO_PROBE_STORES);
+        assert_eq!((p.median_ns(), p.best_ns()), (9 * s, 6 * s));
+        assert_eq!(p.rounds().len(), 3);
+        // rounds_run past the array reads the array only.
+        let wide = MedianProbe { rounds_run: 99, ..rounds_of(&[1, 2, 3, 4, 5]) };
+        assert_eq!(wide.rounds().len(), AUTO_MEDIAN_ROUNDS as usize);
+        assert_eq!((MedianProbe::SKIPPED.median_ns(), MedianProbe::SKIPPED.best_ns()), (0, 0));
+        assert!(MedianProbe::SKIPPED.skipped && !MedianProbe::NONE.skipped);
+        assert_eq!(MedianProbe { skipped: true, ..MedianProbe::NONE }, MedianProbe::SKIPPED);
+    }
+
+    #[test]
+    fn auto_ga100_probes_only_bare_metal_ga100_unless_bar1_store_probe() {
+        assert!(auto_median_probes(true, false, false));
+        assert!(!auto_median_probes(true, true, false), "a guest decides 0 unprobed");
+        assert!(!auto_median_probes(false, false, false), "GB202 decides 0 unprobed");
+        assert!(!auto_median_probes(false, true, false));
+        for ga100 in [false, true] {
+            for hyp in [false, true] {
+                assert!(auto_median_probes(ga100, hyp, true), "bar1_store_probe=1 measures");
+            }
+        }
     }
 
     #[test]

@@ -106,6 +106,9 @@ bool nv_rs_fb_carve_top_down(void);
 bool nv_rs_uvm_hypervisor_present(void);
 int nv_rs_uvm_pt_probe_light(void *io_ptr, u64 *best_ns);
 void nv_rs_uvm_pt_auto_log(u32 gpu_id, u32 mode, u32 reasons, u64 best_ns, u32 stores);
+int nv_rs_uvm_pt_probe_rounds(void *io_ptr, u64 *round_ns, u32 rounds);
+void nv_rs_uvm_pt_auto_median_log(u32 gpu_id, u32 mode, u32 reasons, u64 median_ns, u64 best_ns,
+                                  u32 stores, u32 rounds);
 void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode);
 
 /* Opt-in: UVM GPU page-table pages from a per-GPU VRAM pool (see uvm_node.rs VidPtPool).
@@ -115,14 +118,20 @@ void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode);
  * 3 = auto: decided per GPU session at pool creation (pt_pool.rs resolve_auto): 0 under a
  *     hypervisor, when the BAR1 store probe reads more than 20 ns per store or its canary
  *     fails, else 1. Under a hypervisor it carves and probes nothing unless bar1_store_probe=1
- *     (pt_pool.rs auto_probes). Values above 3 are 0.
+ *     (pt_pool.rs auto_probes).
+ * 4 = auto on GA100 only (pt_pool.rs resolve_auto_median): 1 on a bare-metal
+ *     GA100 whose median BAR1 store round is 20 ns per store or less and whose canary reads
+ *     back, else 0; any other chip (e.g. GB202 in a VM hiding the hypervisor bit) is 0.
+ *     Only bare-metal GA100 is carved and probed unless bar1_store_probe=1
+ *     (pt_pool.rs auto_median_probes). Values above 4 are 0.
  * Read-only at runtime, so no pool can exist while it is 0 (except the fb_carve_top_down
  * placebo, which no page table uses; uvm_pt_mode.h nv_rs_uvm_pt_pool_possible). */
 static unsigned int uvm_pt_vidmem;
 module_param(uvm_pt_vidmem, uint, 0444);
 MODULE_PARM_DESC(uvm_pt_vidmem,
                  "UVM GPU page-table mode on GSP-RM GPUs with physical-mode BAR1: "
-                 "0=sysmem (default), 1=VRAM VOL=1, 2=VRAM VOL=0 (L2-cached), 3=auto");
+                 "0=sysmem (default), 1=VRAM VOL=1, 2=VRAM VOL=0 (L2-cached), 3=auto, "
+                 "4=auto on bare-metal GA100 only (median BAR1 store)");
 
 u32 nv_rs_uvm_pt_vidmem_mode(void)
 {
@@ -130,17 +139,18 @@ u32 nv_rs_uvm_pt_vidmem_mode(void)
 }
 
 /* Read-only status for RS_PARAMS: the page-table mode in force. uvm_pt_vidmem itself for 0, 1
- * and 2 (above 3: 0). For 3 (auto): 0 from load on under a hypervisor, else 3 until the first
- * pool decision of the load, then the mode that decision took (the latest GPU's; every decision
- * also logs a line, a chunk that could not be carved or mapped included). It can stay 3 only
- * while no GPU session got as far as a pool slot (no physical-mode BAR1, or every slot busy).
+ * and 2 (above 4: 0). For 3 or 4 (auto): 0 from load on under a hypervisor, else 3 or 4 until
+ * the first pool decision of the load, then the mode that decision took (the latest GPU's; every
+ * decision also logs a line, a chunk that could not be carved or mapped included; with 4 the
+ * line names uvm_pt_vidmem_resolved=N). It can stay 3 or 4 only while no GPU session got as far
+ * as a pool slot (no physical-mode BAR1, or every slot busy).
  * nv_rs_uvm_node_init sets the load value (uvm_pt_mode.h, which tests/uvm-pt-mode holds
  * against pt_pool.rs resolved_at_load). */
 static unsigned int uvm_pt_vidmem_resolved;
 module_param(uvm_pt_vidmem_resolved, uint, 0444);
 MODULE_PARM_DESC(uvm_pt_vidmem_resolved,
                  "Read-only status: page-table mode in force (uvm_pt_vidmem, or what auto chose; "
-                 "3 = auto not decided yet)");
+                 "3 or 4 = auto not decided yet)");
 
 void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode)
 {
@@ -523,6 +533,80 @@ void nv_rs_uvm_pt_auto_log(u32 gpu_id, u32 mode, u32 reasons, u64 best_ns, u32 s
             gpu_id, mode, (reasons & 1U) ? ", hypervisor" : "", (reasons & 2U) ? ", no probe" : "",
             (reasons & 4U) ? ", canary FAILED" : "", (reasons & 8U) ? ", slow store" : "",
             (unsigned long long)(x100 / 100ULL), (unsigned long long)(x100 % 100ULL), stores);
+}
+
+/* The uvm_pt_vidmem=4 probe (pt_pool.rs AUTO_MEDIAN_ROUNDS, resolve_auto_median), through the
+ * fresh chunk's write-combined mapping before the pool hands out a page: rounds (1 to 8) rounds
+ * of 4096 writeq over its first 8 pages, each closed by mb() and a readq, every round's ns kept
+ * in round_ns[] for the median. Then the canary of nv_rs_uvm_pt_probe_light: a distinct value in
+ * the first and last qword of each page, read back after the drain, and the 8 pages zeroed
+ * again and read back. Returns 1 when everything read back as written, 0 if not (or without a
+ * mapping, or with a round count out of range, when round_ns is left as it was). */
+int nv_rs_uvm_pt_probe_rounds(void *io_ptr, u64 *round_ns, u32 rounds)
+{
+    void __iomem *io = (void __iomem *)io_ptr;
+    int ok = 1;
+    u32 i;
+
+    if (!io || !round_ns || !rounds || rounds > 8U)
+        return 0;
+    for (i = 0; i < rounds; i++)
+        round_ns[i] =
+            nv_rs_pt_probe_burst(io, NV_RS_PT_PROBE_STORES, 8U, 0x6a40000000000000ULL);
+    for (i = 0; i < 8U; i++) {
+        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
+
+        writeq(0xca4a000000000000ULL | ((u64)i << 8), page);
+        writeq(0xca4a0000000000ffULL | ((u64)i << 8), page + NV_RS_UVM_PT_PAGE - 8U);
+    }
+    mb();
+    for (i = 0; i < 8U; i++) {
+        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
+
+        if (readq(page) != (0xca4a000000000000ULL | ((u64)i << 8)) ||
+            readq(page + NV_RS_UVM_PT_PAGE - 8U) != (0xca4a0000000000ffULL | ((u64)i << 8)))
+            ok = 0;
+    }
+    memset_io(io, 0, 8U * NV_RS_UVM_PT_PAGE);
+    mb();
+    for (i = 0; i < 8U; i++) {
+        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
+
+        if (readq(page) | readq(page + NV_RS_UVM_PT_PAGE - 8U))
+            ok = 0;
+    }
+    return ok;
+}
+
+/* One line per uvm_pt_vidmem=4 decision (reasons: pt_pool.rs auto_reason bits; 32 = not GA100),
+ * naming the status it sets (uvm_pt_vidmem_resolved=N) and the median and fastest of its rounds
+ * per store. stores == 0: nothing was measured, because no chunk could be carved or mapped for
+ * the session (no probe), or because none was carved (skipped, bit 4: a chip but GA100, or a
+ * hypervisor, without bar1_store_probe=1). */
+void nv_rs_uvm_pt_auto_median_log(u32 gpu_id, u32 mode, u32 reasons, u64 median_ns, u64 best_ns,
+                                  u32 stores, u32 rounds)
+{
+    u64 med = stores ? median_ns * 100ULL / stores : 0;
+    u64 best = stores ? best_ns * 100ULL / stores : 0;
+
+    if (!stores) {
+        pr_info("nvidia_rs: uvm_pt_vidmem=4 (auto GA100) gpu=0x%08x "
+                "uvm_pt_vidmem_resolved=%u%s%s%s; BAR1 store not measured (%s)\n",
+                gpu_id, mode, (reasons & 32U) ? ", not GA100" : "",
+                (reasons & 1U) ? ", hypervisor" : "", (reasons & 2U) ? ", no probe" : "",
+                (reasons & 16U) ? "not probed off bare-metal GA100; bar1_store_probe=1 measures it"
+                                : "no page-table pool chunk");
+        return;
+    }
+    pr_info("nvidia_rs: uvm_pt_vidmem=4 (auto GA100) gpu=0x%08x "
+            "uvm_pt_vidmem_resolved=%u%s%s%s%s%s; BAR1 write-combined store median "
+            "%llu.%02llu ns best %llu.%02llu ns (%u rounds of %u)\n",
+            gpu_id, mode, (reasons & 32U) ? ", not GA100" : "",
+            (reasons & 1U) ? ", hypervisor" : "", (reasons & 2U) ? ", no probe" : "",
+            (reasons & 4U) ? ", canary FAILED" : "", (reasons & 8U) ? ", slow store" : "",
+            (unsigned long long)(med / 100ULL), (unsigned long long)(med % 100ULL),
+            (unsigned long long)(best / 100ULL), (unsigned long long)(best % 100ULL), rounds,
+            stores);
 }
 
 /* Shuts down the page-table pool of gpu_id (0: every pool) before GSP-RM teardown restores

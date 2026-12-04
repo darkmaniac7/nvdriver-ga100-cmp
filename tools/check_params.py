@@ -159,7 +159,7 @@ EXPECT = [
     ("l2_sysmem_evict", "bool", "Y", "0444", "L2 sysmem eviction on unmap"),
     ("uvm_destroy_tlb_flush", "bool", "Y", "0444", "L2/TLB flush safety default"),
     ("mc_service_nonstall_drain", "bool", "N", "0444", "L2/TLB flush safety default"),
-    ("uvm_pt_vidmem", "uint", "0 (0x0)", "0444", "UVM page tables in VRAM (0=off, 3=auto)"),
+    ("uvm_pt_vidmem", "uint", "0 (0x0)", "0444", "UVM page tables in VRAM (0=off, 3=auto, 4=auto bare-metal GA100 median)"),
     ("sysmem_large_pte", "uint", "0 (0x0)", "0444", "opt-in large sysmem PTEs"),
     ("uvm_pt_4k_sysmem", "uint", "0 (0x0)", "0444", "4 KiB sysmem leaf placement"),
     ("bar1_store_probe", "uint", "0 (0x0)", "0444", "BAR1 store latency probe"),
