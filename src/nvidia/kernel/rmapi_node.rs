@@ -14067,10 +14067,11 @@ unsafe fn gsp_exec_event_alloc(
     0
 }
 
-/// Allocates a stall (non-`FLAG_NONSTALL_INTR`) OS event under a local GSP-mirrored parent
-/// (`Subdevice 0x2080` / `Device 0x0080`): registers locally in `ControlNode` AND forwards a
-/// scrubbed `NV0005_ALLOC_PARAMETERS` (`data = 0`, `notifyIndex |= NV01_EVENT_CLIENT_RM`) to
-/// GSP-RM so unsolicited `POST_EVENT` (`0x1003`) messages are delivered.
+/// Allocates an OS event (`0x05` / `0x79`) under a local GSP-mirrored parent (`Subdevice 0x2080`
+/// / `Device 0x0080`) using the unified `(node.server + GSP_ROUTES)` handle namespace: registers
+/// locally in `ControlNode`, and for stall events (non-`FLAG_NONSTALL_INTR`) forwards a scrubbed
+/// `NV0005_ALLOC_PARAMETERS` (`data = 0`, `notifyIndex |= NV01_EVENT_CLIENT_RM`) to GSP-RM so
+/// unsolicited `POST_EVENT` (`0x1003`) messages are delivered.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -14114,6 +14115,25 @@ unsafe fn gsp_exec_local_parent_event_alloc(
     } else {
         0
     };
+    let req_new = gsp_rd_u32(top, 8);
+    if req_new != 0 && routes.lookup_object(h_root, req_new).is_some() {
+        gsp_wr_u32(top, status_off, nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
+        return 0;
+    }
+    let prealloc_handle = if req_new == 0 {
+        match gsp_alloc_free_handle(node, routes, h_root) {
+            Ok(h) => {
+                gsp_wr_u32(top, 8, h);
+                true
+            }
+            Err(st) => {
+                gsp_wr_u32(top, status_off, st.0);
+                return 0;
+            }
+        }
+    } else {
+        false
+    };
     let rc = node.execute_full(
         &mut KernelOs,
         &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -14124,6 +14144,9 @@ unsafe fn gsp_exec_local_parent_event_alloc(
         pending,
     );
     if rc != 0 || gsp_rd_u32(top, status_off) != 0 {
+        if prealloc_handle {
+            gsp_wr_u32(top, 8, 0);
+        }
         return rc;
     }
     let resolved_new = gsp_rd_u32(top, 8);
@@ -14141,6 +14164,9 @@ unsafe fn gsp_exec_local_parent_event_alloc(
             })
         {
             gsp_rollback_local(node, &call.caller, h_root, h_parent, resolved_new);
+            if prealloc_handle {
+                gsp_wr_u32(top, 8, 0);
+            }
             gsp_wr_u32(top, status_off, st.0);
             return 0;
         }
@@ -14161,6 +14187,9 @@ unsafe fn gsp_exec_local_parent_event_alloc(
         if gst != nv_rs_abi::NvStatus::OK {
             // The caller would otherwise wait on an event GSP-RM never signals.
             gsp_rollback_local(node, &call.caller, h_root, h_parent, resolved_new);
+            if prealloc_handle {
+                gsp_wr_u32(top, 8, 0);
+            }
             gsp_wr_u32(top, status_off, gst.0);
             return 0;
         }
@@ -14168,6 +14197,9 @@ unsafe fn gsp_exec_local_parent_event_alloc(
             let (st, _) =
                 gsp_untrack_and_free(routes, gpu_id, h_root, h_parent, resolved_new, real_class);
             gsp_rollback_local(node, &call.caller, h_root, h_parent, resolved_new);
+            if prealloc_handle {
+                gsp_wr_u32(top, 8, 0);
+            }
             gsp_wr_u32(top, status_off, st.0);
             return 0;
         }
@@ -16701,13 +16733,6 @@ unsafe fn gsp_try_execute(
             //   so GSP-RM emits unsolicited POST_EVENT (0x1003) notifications.
             if gsp_route::is_os_event_class(h_class) {
                 if node.server.object(h_root, h_parent).is_some() {
-                    let is_nonstall = params.len() >= 16
-                        && (gsp_rd_u32(params, 12)
-                            & nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR)
-                            != 0;
-                    if is_nonstall {
-                        return None;
-                    }
                     return Some(gsp_exec_local_parent_event_alloc(
                         node, call, routes, top, params, pending, gpu_id, h_root, h_parent,
                         h_class, status_off,
@@ -29121,6 +29146,131 @@ mod ga100_p2p_ipc_tests {
                     super::tests::RELEASED.lock().unwrap().iter().filter(|&&t| t == tok).count(),
                     1
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn safety4_local_parent_os_events_share_gsp_handle_namespace() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // Allocate a local Device and Subdevice on GPU0 so the event parent exists in BOTH
+            // node.server and GSP_ROUTES.
+            let dev0_local = 0x5c00_1e01u32;
+            let sub0_local = 0x5c00_20e1u32;
+            let call2b = Call { caller: caller_for(OWNER_A, false), escape: 0x2b, control_node: true };
+            let mut w = UserWrites::default();
+
+            let mut top_d = [0u8; 0x30];
+            gsp_wr_u32(&mut top_d, 0, f.client_a);
+            gsp_wr_u32(&mut top_d, 4, f.client_a);
+            gsp_wr_u32(&mut top_d, 8, dev0_local);
+            gsp_wr_u32(&mut top_d, 12, gsp_route::CLASS_DEVICE);
+            gsp_wr_u64(&mut top_d, 16, 1);
+            gsp_wr_u32(&mut top_d, 24, 56);
+            let mut dev_p = [0u8; 56];
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call2b, &mut top_d, &mut dev_p, &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top_d, 40), status::OK.0);
+
+            let mut top_s = [0u8; 0x30];
+            gsp_wr_u32(&mut top_s, 0, f.client_a);
+            gsp_wr_u32(&mut top_s, 4, dev0_local);
+            gsp_wr_u32(&mut top_s, 8, sub0_local);
+            gsp_wr_u32(&mut top_s, 12, gsp_route::CLASS_SUBDEVICE);
+            gsp_wr_u64(&mut top_s, 16, 1);
+            gsp_wr_u32(&mut top_s, 24, 4);
+            let mut sub_p = [0u8; 4];
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call2b, &mut top_s, &mut sub_p, &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top_s, 40), status::OK.0);
+
+            // Register an OS event fd for client_a so ControlNode event construction succeeds.
+            let ev_fd = 17u32;
+            let mut ev_fd_top = [0u8; 16];
+            gsp_wr_u32(&mut ev_fd_top, 0, f.client_a);
+            gsp_wr_u32(&mut ev_fd_top, 8, ev_fd);
+            assert_eq!(f.node.classes.events.alloc_os_event(OWNER_A, &mut ev_fd_top), Ok(()));
+            assert_eq!(gsp_rd_u32(&ev_fd_top, 12), status::OK.0);
+
+            // Test BOTH nonstall (FLAG_NONSTALL_INTR | 35) and stall (35) local-parent OS events:
+            // 1. Explicit handle colliding with a route-only GSP_ROUTES entry returns INSERT_DUPLICATE_NAME.
+            // 2. Auto-allocation (hObjectNew == 0) skips the pre-existing GSP_ROUTES handle and leaves
+            //    the pre-existing route untouched.
+            for (is_nonstall, notify_idx) in [
+                (true, nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR | 35),
+                (false, 35u32),
+            ] {
+                let h_probe = f.node.server.alloc_external_handle(f.client_a).unwrap();
+                let h_route_only = h_probe.wrapping_add(1);
+                assert!(routes.track_object(f.client_a, h_route_only, GPU0, 0x0040));
+
+                let mut ev_p = [0u8; 24];
+                gsp_wr_u32(&mut ev_p, 0, f.client_a);
+                gsp_wr_u32(&mut ev_p, 4, sub0_local);
+                gsp_wr_u32(&mut ev_p, 8, nv_rs_core::rmapi::event::CLASS_OS_EVENT);
+                gsp_wr_u32(&mut ev_p, 12, notify_idx);
+                gsp_wr_u64(&mut ev_p, 16, u64::from(ev_fd));
+
+                // Explicit collision -> INSERT_DUPLICATE_NAME, zero GSP RPCs.
+                MOCK_FWD_LOG.lock().unwrap().clear();
+                let mut top_dup = [0u8; 0x30];
+                gsp_wr_u32(&mut top_dup, 0, f.client_a);
+                gsp_wr_u32(&mut top_dup, 4, sub0_local);
+                gsp_wr_u32(&mut top_dup, 8, h_route_only);
+                gsp_wr_u32(&mut top_dup, 12, nv_rs_core::rmapi::event::CLASS_OS_EVENT);
+                gsp_wr_u64(&mut top_dup, 16, 1);
+                gsp_wr_u32(&mut top_dup, 24, 24);
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_dup, &mut ev_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_dup, 40), status::INSERT_DUPLICATE_NAME.0);
+                assert!(MOCK_FWD_LOG.lock().unwrap().is_empty());
+
+                // Auto-allocation (hObjectNew == 0) -> skips h_route_only cleanly.
+                MOCK_FWD_LOG.lock().unwrap().clear();
+                gsp_wr_u64(&mut ev_p, 16, u64::from(ev_fd));
+                let mut top_auto = [0u8; 0x30];
+                gsp_wr_u32(&mut top_auto, 0, f.client_a);
+                gsp_wr_u32(&mut top_auto, 4, sub0_local);
+                gsp_wr_u32(&mut top_auto, 8, 0);
+                gsp_wr_u32(&mut top_auto, 12, nv_rs_core::rmapi::event::CLASS_OS_EVENT);
+                gsp_wr_u64(&mut top_auto, 16, 1);
+                gsp_wr_u32(&mut top_auto, 24, 24);
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_auto, &mut ev_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_auto, 40), status::OK.0);
+                let h_alloc = gsp_rd_u32(&top_auto, 8);
+                assert_ne!(h_alloc, 0);
+                assert_ne!(
+                    h_alloc, h_route_only,
+                    "local-parent OS event (nonstall={is_nonstall}) must skip pre-existing GSP_ROUTES handle"
+                );
+                assert_eq!(routes.lookup_object(f.client_a, h_route_only), Some((GPU0, 0x0040)));
+                if is_nonstall {
+                    assert!(
+                        MOCK_FWD_LOG.lock().unwrap().is_empty(),
+                        "nonstall local-parent OS event must stay local-only"
+                    );
+                } else {
+                    assert!(
+                        MOCK_FWD_LOG.lock().unwrap().iter().any(|&(g, esc)| g == GPU0 && esc == 0x2b),
+                        "stall local-parent OS event must forward 0x2b to GSP-RM"
+                    );
+                    assert_eq!(
+                        routes.lookup_object(f.client_a, h_alloc),
+                        Some((GPU0, nv_rs_core::rmapi::event::CLASS_OS_EVENT))
+                    );
+                }
             }
         }
     }
