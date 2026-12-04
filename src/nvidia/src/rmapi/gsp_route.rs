@@ -612,6 +612,41 @@ impl GspBar1Mapping {
     };
 }
 
+/// Fill of one fixed-capacity table for the `gsp_route_hwm` status: the
+/// entries a scan walks now (the table's high-water mark; the live count of a hash table), the
+/// most in use at once since load, and the capacity. A high-water mark grows only when every
+/// entry below it is in use (an insert takes the lowest free entry first), so its peak is the
+/// peak in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableFill {
+    pub now: u32,
+    pub peak: u32,
+    pub cap: u32,
+}
+
+impl TableFill {
+    #[inline]
+    pub const fn of(now: usize, peak: usize, cap: usize) -> Self {
+        Self {
+            now: now as u32,
+            peak: peak as u32,
+            cap: cap as u32,
+        }
+    }
+}
+
+/// Tables in [`GspRouteTable::fill`], in its order.
+pub const GSP_ROUTE_FILL_TABLES: usize = 7;
+
+/// Raises a table's since-load peak to its count after an insert grew it. Only the peak is
+/// written: what the table holds and answers is the same with or without it.
+#[inline(always)]
+pub(crate) fn raise_peak(peak: &mut usize, count: usize) {
+    if count > *peak {
+        *peak = count;
+    }
+}
+
 /// Fixed-capacity `#![no_std]` routing table tracking which clients, object handles,
 /// memory allocations, BAR1 mappings, VA spaces, and channels belong to live GSP-RM sessions.
 pub struct GspRouteTable {
@@ -631,6 +666,10 @@ pub struct GspRouteTable {
     vaspaces_hwm: usize,
     bar1_maps: [GspBar1Mapping; MAX_GSP_BAR1_MAPS],
     bar1_maps_hwm: usize,
+    /// Since-load peaks of the `*_hwm` marks ([`TableFill`]), in [`Self::fill`] order: clients,
+    /// objects, memories, channels, TSGs, VA spaces, BAR1 maps. Written only where a mark grows
+    /// and read only by [`Self::fill`]; [`Self::clear_all`] keeps them.
+    peaks: [usize; GSP_ROUTE_FILL_TABLES],
 }
 
 impl GspRouteTable {
@@ -650,7 +689,23 @@ impl GspRouteTable {
             vaspaces_hwm: 0,
             bar1_maps: [GspBar1Mapping::EMPTY; MAX_GSP_BAR1_MAPS],
             bar1_maps_hwm: 0,
+            peaks: [0; GSP_ROUTE_FILL_TABLES],
         }
+    }
+
+    /// The `gsp_route_hwm` fill of each table: clients, objects, memories, channels, TSGs, VA
+    /// spaces, BAR1 maps.
+    pub fn fill(&self) -> [TableFill; GSP_ROUTE_FILL_TABLES] {
+        let p = &self.peaks;
+        [
+            TableFill::of(self.clients_hwm, p[0], MAX_GSP_CLIENTS),
+            TableFill::of(self.objects_hwm, p[1], MAX_GSP_OBJECTS),
+            TableFill::of(self.memories_hwm, p[2], MAX_GSP_MEMORIES),
+            TableFill::of(self.channels_hwm, p[3], MAX_GSP_CHANNELS),
+            TableFill::of(self.tsgs_hwm, p[4], MAX_GSP_TSGS),
+            TableFill::of(self.vaspaces_hwm, p[5], MAX_GSP_VASPACES),
+            TableFill::of(self.bar1_maps_hwm, p[6], MAX_GSP_BAR1_MAPS),
+        ]
     }
 
     #[inline]
@@ -734,6 +789,7 @@ impl GspRouteTable {
         if self.clients_hwm < MAX_GSP_CLIENTS {
             self.clients[self.clients_hwm] = (gpu_id, client);
             self.clients_hwm += 1;
+            raise_peak(&mut self.peaks[0], self.clients_hwm);
             true
         } else {
             false
@@ -793,6 +849,7 @@ impl GspRouteTable {
         } else if self.objects_hwm < MAX_GSP_OBJECTS {
             self.objects[self.objects_hwm] = (client, object, gpu_id, class);
             self.objects_hwm += 1;
+            raise_peak(&mut self.peaks[1], self.objects_hwm);
             true
         } else {
             false
@@ -852,6 +909,7 @@ impl GspRouteTable {
         } else if self.memories_hwm < MAX_GSP_MEMORIES {
             self.memories[self.memories_hwm] = meta;
             self.memories_hwm += 1;
+            raise_peak(&mut self.peaks[2], self.memories_hwm);
             true
         } else {
             false
@@ -924,6 +982,7 @@ impl GspRouteTable {
         } else if self.channels_hwm < MAX_GSP_CHANNELS {
             self.channels[self.channels_hwm] = meta;
             self.channels_hwm += 1;
+            raise_peak(&mut self.peaks[3], self.channels_hwm);
             true
         } else {
             false
@@ -1159,6 +1218,7 @@ impl GspRouteTable {
         } else if self.tsgs_hwm < MAX_GSP_TSGS {
             self.tsgs[self.tsgs_hwm] = meta;
             self.tsgs_hwm += 1;
+            raise_peak(&mut self.peaks[4], self.tsgs_hwm);
             true
         } else {
             false
@@ -1608,6 +1668,7 @@ impl GspRouteTable {
         } else if self.vaspaces_hwm < MAX_GSP_VASPACES {
             self.vaspaces[self.vaspaces_hwm] = meta;
             self.vaspaces_hwm += 1;
+            raise_peak(&mut self.peaks[5], self.vaspaces_hwm);
             true
         } else {
             false
@@ -1672,6 +1733,7 @@ impl GspRouteTable {
         if self.bar1_maps_hwm < MAX_GSP_BAR1_MAPS {
             self.bar1_maps[self.bar1_maps_hwm] = map;
             self.bar1_maps_hwm += 1;
+            raise_peak(&mut self.peaks[6], self.bar1_maps_hwm);
             true
         } else {
             false
@@ -5079,6 +5141,9 @@ pub struct GspFbAllocator {
     /// Overflow fallback (`F9`): `(accessor_gpu, owner_gpu)` pairs whose whole owner region stays
     /// quarantined when all `MAX_PEER_QUARANTINE_SPANS` slots are occupied by distinct pairs.
     peer_quar_overflow: [(u32, u32); MAX_CLIENT_GPUS],
+    /// Most entries in `allocs` at once since load (the `gsp_route_hwm` status); written only
+    /// where an insert raises `total_allocs`, kept by [`Self::clear_all`].
+    allocs_peak: usize,
 }
 
 impl GspFbAllocator {
@@ -5094,7 +5159,14 @@ impl GspFbAllocator {
             owner_reuse: false,
             peer_quar: [PeerQuarantineSpan::EMPTY; MAX_PEER_QUARANTINE_SPANS],
             peer_quar_overflow: [(0, 0); MAX_CLIENT_GPUS],
+            allocs_peak: 0,
         }
+    }
+
+    /// The `gsp_route_hwm` fill of the allocation table: entries now, the most since load, and
+    /// [`MAX_GSP_FB_ALLOCS`].
+    pub fn alloc_fill(&self) -> TableFill {
+        TableFill::of(self.total_allocs as usize, self.allocs_peak, MAX_GSP_FB_ALLOCS)
     }
 
     /// Selects the v1 owner rule (`vram_scrub_unsafe_owner_reuse`): a free keeps its owner's
@@ -5619,6 +5691,7 @@ impl GspFbAllocator {
             if self.allocs[idx].gpu_id == 0 {
                 self.allocs[idx] = entry;
                 self.total_allocs = self.total_allocs.saturating_add(1);
+                raise_peak(&mut self.allocs_peak, self.total_allocs as usize);
                 return true;
             }
             idx = (idx + 1) & GSP_FB_ALLOC_MASK;
@@ -13601,6 +13674,113 @@ mod tests {
         assert_eq!(rd_u32(&p2, 0x14), 0x02); // subClass (3D controller)
         assert_eq!(rd_u32(&p2, 0x18), 0x03); // baseClass (Display controller)
     }
+    fn fill_mem(client: u32, object: u32) -> GspMemoryMeta {
+        GspMemoryMeta { client, object, gpu_id: 1, class: 0x0040, size: 0x20_0000, ..GspMemoryMeta::EMPTY }
+    }
+
+    /// `gsp_route_hwm`: each table's fill reads its mark now, the most in
+    /// use at once since load and its capacity. The peak follows growth only: a free, a trim
+    /// and `clear_all` leave it, and a re-insert into a hole below the mark does not move it.
+    #[test]
+    fn route_fill_peaks_follow_growth_and_survive_frees_trims_and_clear_all() {
+        let mut rt = new_rt();
+        let caps = [
+            MAX_GSP_CLIENTS,
+            MAX_GSP_OBJECTS,
+            MAX_GSP_MEMORIES,
+            MAX_GSP_CHANNELS,
+            MAX_GSP_TSGS,
+            MAX_GSP_VASPACES,
+            MAX_GSP_BAR1_MAPS,
+        ];
+        assert_eq!(rt.fill(), caps.map(|c| TableFill::of(0, 0, c)));
+        let client = 0xc1d0_0009u32;
+        assert!(rt.mark_client_mirrored(1, client));
+        for k in 1..=10u32 {
+            assert!(rt.track_object(client, k, 1, 0x0040));
+            assert!(rt.track_memory(fill_mem(client, k)));
+        }
+        assert!(rt.track_tsg(GspTsgMeta { client, object: 0x4001, gpu_id: 1, ..GspTsgMeta::EMPTY }));
+        assert!(rt.track_channel(GspChannelMeta {
+            client,
+            object: 0x8001,
+            gpu_id: 1,
+            class: 0xc56f,
+            tsg_handle: 0x4001,
+            ..GspChannelMeta::EMPTY
+        }));
+        assert!(rt.track_vaspace(GspVaSpaceMeta {
+            client,
+            object: 0x90f1,
+            gpu_id: 1,
+            root_phys: 1 << 20,
+            device_handle: 0x5c00_0001,
+        }));
+        assert!(rt.track_bar1_mapping(GspBar1Mapping { client, memory: 1, gpu_id: 1, address: 1 << 32 }));
+        let f = rt.fill();
+        assert_eq!(f.map(|t| (t.now, t.peak)), [(1, 1), (10, 10), (10, 10), (1, 1), (1, 1), (1, 1), (1, 1)]);
+        assert_eq!(f.map(|t| t.cap as usize), caps);
+        // A hole below the mark is reused: neither the mark nor the peak moves.
+        rt.remove_object(client, 3);
+        assert!(rt.track_object(client, 33, 1, 0x0040));
+        assert!(rt.track_memory(fill_mem(client, 33)));
+        assert_eq!((rt.fill()[1], rt.fill()[2]), (TableFill::of(10, 10, MAX_GSP_OBJECTS), TableFill::of(10, 10, MAX_GSP_MEMORIES)));
+        // The top half freed: the marks trim to 5, the peaks stay at 10.
+        for k in 6..=10u32 {
+            rt.remove_object(client, k);
+        }
+        let f = rt.fill();
+        assert!(f[1].now < 10 && f[2].now < 10, "{f:?}");
+        assert_eq!((f[1].peak, f[2].peak), (10, 10));
+        // Growing back past the old peak raises it.
+        for k in 100..=110u32 {
+            assert!(rt.track_object(client, k, 1, 0x0040));
+        }
+        assert_eq!(rt.fill()[1].peak, rt.fill()[1].now);
+        assert!(rt.fill()[1].peak > 10);
+        let peaks = rt.fill().map(|t| t.peak);
+        // clear_all empties every table and keeps the since-load peaks.
+        rt.clear_all();
+        assert_eq!(rt.fill().map(|t| t.now), [0; GSP_ROUTE_FILL_TABLES]);
+        assert_eq!(rt.fill().map(|t| t.peak), peaks);
+        assert!(!rt.is_client_mirrored(1, client));
+    }
+
+    /// The peak of a full table is its capacity, and a refused insert past it changes nothing.
+    #[test]
+    fn route_fill_peak_reaches_capacity_and_a_refused_insert_leaves_it() {
+        let mut rt = new_rt();
+        for k in 0..MAX_GSP_CLIENTS as u32 {
+            assert!(rt.mark_client_mirrored(1, 0x100 + k));
+        }
+        assert!(!rt.mark_client_mirrored(1, 0x9999));
+        assert_eq!(rt.fill()[0], TableFill::of(MAX_GSP_CLIENTS, MAX_GSP_CLIENTS, MAX_GSP_CLIENTS));
+    }
+
+    /// The FB allocation table's fill: entries now, the most since load, `MAX_GSP_FB_ALLOCS`;
+    /// frees and `clear_all` keep the peak.
+    #[test]
+    fn fb_alloc_fill_peak_follows_live_allocations() {
+        let mb = 1u64 << 20;
+        let mut fb = new_fb();
+        assert_eq!(fb.alloc_fill(), TableFill::of(0, 0, MAX_GSP_FB_ALLOCS));
+        assert!(fb.seed_gpu(7, 0, (1u64 << 30) - 1));
+        let mut bases = std::vec::Vec::new();
+        for _ in 0..6 {
+            bases.push(fb.alloc(7, 2 * mb, 0, FB_TAG_FOREIGN).unwrap().0);
+        }
+        let seeded = fb.alloc_fill();
+        assert_eq!((seeded.now, seeded.peak), (seeded.peak, seeded.now));
+        assert!(seeded.now >= 6);
+        for b in &bases[..4] {
+            assert!(fb.free(7, *b));
+        }
+        let f = fb.alloc_fill();
+        assert_eq!((f.now, f.peak), (seeded.now - 4, seeded.peak));
+        fb.clear_all();
+        assert_eq!(fb.alloc_fill(), TableFill::of(0, seeded.peak as usize, MAX_GSP_FB_ALLOCS));
+    }
+
     #[test]
     fn route_table_eight_gpu_headroom_hwm_trim_and_capacity_reuse() {
         let mut rt = new_rt();

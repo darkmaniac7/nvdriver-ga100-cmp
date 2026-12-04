@@ -107,6 +107,9 @@ bool nv_rs_uvm_hypervisor_present(void);
 int nv_rs_uvm_pt_probe_light(void *io_ptr, u64 *best_ns);
 void nv_rs_uvm_pt_auto_log(u32 gpu_id, u32 mode, u32 reasons, u64 best_ns, u32 stores);
 int nv_rs_uvm_pt_probe_rounds(void *io_ptr, u64 *round_ns, u32 rounds);
+void nv_rs_uvm_pt_pool_hwm_note(u32 pages);
+void nv_rs_uvm_pt_pool_full_once(u32 gpu_id, u64 fb_base, u32 in_use);
+u32 nv_rs_gsp_route_hwm_read(u32 *out, u32 n);
 void nv_rs_uvm_pt_auto_median_log(u32 gpu_id, u32 mode, u32 reasons, u64 median_ns, u64 best_ns,
                                   u32 stores, u32 rounds);
 void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode);
@@ -156,6 +159,84 @@ void nv_rs_uvm_pt_vidmem_resolved_set(u32 mode)
 {
     WRITE_ONCE(uvm_pt_vidmem_resolved, mode);
 }
+
+/* Read-only status parameters refuse a value at load time as well (the
+ * load then fails, naming the parameter), so they always read what the driver measured. */
+static int nv_rs_status_param_set(const char *val, const struct kernel_param *kp)
+{
+    (void)val;
+    (void)kp;
+    return -EPERM;
+}
+
+/* Read-only status: the most UVM page-table pool pages in use at once in any GPU's pool since
+ * load (of 4096 per pool, pt_pool.rs PT_POOL_PAGES). 0 while no pool hands out a page: always
+ * at uvm_pt_vidmem=0 (the default), also with the fb_carve_top_down placebo. Raised under
+ * nv_rs_uvm_lock by uvm_node.rs pt_pool_note_in_use. */
+static unsigned int uvm_pt_pool_hwm;
+static const struct kernel_param_ops nv_rs_uvm_pt_pool_hwm_ops = {
+    .set = nv_rs_status_param_set,
+    .get = param_get_uint,
+};
+module_param_cb(uvm_pt_pool_hwm, &nv_rs_uvm_pt_pool_hwm_ops, &uvm_pt_pool_hwm, 0444);
+__MODULE_PARM_TYPE(uvm_pt_pool_hwm, "uint");
+MODULE_PARM_DESC(uvm_pt_pool_hwm,
+                 "Read-only status: most UVM page-table pool pages in use at once since load "
+                 "(of 4096 per GPU; 0 at uvm_pt_vidmem=0)");
+
+void nv_rs_uvm_pt_pool_hwm_note(u32 pages)
+{
+    if (pages > READ_ONCE(uvm_pt_pool_hwm))
+        WRITE_ONCE(uvm_pt_pool_hwm, pages);
+}
+
+/* A page-table pool is full and a page table falls back to sysmem: the load's first such
+ * fallback prints this line whatever gsp_debug says (diag 0x00a4 carries each pool's first
+ * under gsp_debug) so pool-full fallback is always visible in kernel logs. */
+void nv_rs_uvm_pt_pool_full_once(u32 gpu_id, u64 fb_base, u32 in_use)
+{
+    pr_info_once("nvidia_rs: uvm_pt_vidmem page-table pool full on gpu=0x%08x (FB 0x%llx, %u of "
+                 "4096 pages in use): further page tables fall back to sysmem\n",
+                 gpu_id, (unsigned long long)fb_base, in_use);
+}
+
+/* Read-only status: fill of the fixed GSP route and tracking tables,
+ * formatted as "name=now/peak/cap" per table: now = entries a scan
+ * walks today (the table's high-water mark), peak = most in use at once since load, cap = its
+ * capacity. Order and names: rmapi_node.rs GSP_ROUTE_HWM_TABLES. A read takes nv_rs_rmapi_lock
+ * (after kernel_param_lock, which nothing takes under nv_rs_rmapi_lock) and waits for an RM call
+ * in flight. It lives here because rmapi_node.c is shared with the EDU guest build. */
+static int nv_rs_gsp_route_hwm_get(char *buf, const struct kernel_param *kp)
+{
+    static const char *const names[] = {
+        "clients", "objects", "memories", "channels", "tsgs", "vaspaces", "bar1_maps",
+        "fb_allocs", "fast_channels", "fast_tsgs", "fast_descendants",
+    };
+    u32 v[ARRAY_SIZE(names) * 3];
+    u32 got;
+    u32 i;
+    int len = 0;
+
+    (void)kp;
+    nv_rs_rmapi_node_lock();
+    got = nv_rs_gsp_route_hwm_read(v, ARRAY_SIZE(v));
+    nv_rs_rmapi_node_unlock();
+    for (i = 0; i + 3U <= got && i / 3U < ARRAY_SIZE(names); i += 3U)
+        len += scnprintf(buf + len, PAGE_SIZE - len, "%s%s=%u/%u/%u", i ? " " : "",
+                         names[i / 3U], v[i], v[i + 1U], v[i + 2U]);
+    len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+    return len;
+}
+
+static const struct kernel_param_ops nv_rs_gsp_route_hwm_ops = {
+    .set = nv_rs_status_param_set,
+    .get = nv_rs_gsp_route_hwm_get,
+};
+module_param_cb(gsp_route_hwm, &nv_rs_gsp_route_hwm_ops, NULL, 0444);
+__MODULE_PARM_TYPE(gsp_route_hwm, "string");
+MODULE_PARM_DESC(gsp_route_hwm,
+                 "Read-only status: fill of the GSP route and tracking tables as "
+                 "name=now/peak/capacity (now: entries scanned, peak: most in use since load)");
 
 /* The CPU reports a hypervisor (CPUID leaf 1 ECX bit 31, set in hypervisor guests such as ESXi). Unknown
  * outside x86: treated as a guest, so auto keeps sysmem page tables there. */

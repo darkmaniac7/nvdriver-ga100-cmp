@@ -1682,6 +1682,50 @@ unsafe fn cpu_rm_fast_ctrl_remove_client(client: u32, failed_gpus: &[u32]) {
     }
 }
 
+/// Tables of the `gsp_route_hwm` status, in the order uvm_node.c names them: the seven
+/// `GSP_ROUTES` tables (`GspRouteTable::fill`: clients, objects, memories, channels, TSGs, VA
+/// spaces, BAR1 maps), the `GSP_FB_ALLOC` allocations, and the three CPU-RM fast-control tables
+/// (`CpuRmFastCtrlState::fill`: channels, TSGs, descendants).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const GSP_ROUTE_HWM_TABLES: usize = nv_rs_core::rmapi::gsp_route::GSP_ROUTE_FILL_TABLES
+    + 1
+    + nv_rs_core::rmapi::cpu_rm_fast_ctrl::FAST_FILL_TABLES;
+
+/// The `gsp_route_hwm` status (uvm_node.c), reporting fill of the fixed route tables against
+/// the fixed tables: for each table of [`GSP_ROUTE_HWM_TABLES`], in its order, `now` (the
+/// entries a scan walks now), `peak` (the most in use at once since load) and `cap`. The
+/// fast-control tables read 0 used before their state exists. Writes whole triples only, at
+/// most `n / 3` of them, and returns the words written; reads only, so it changes nothing.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (it guards every table read here); `out` points at `n`
+/// writable words, or is null (nothing is written).
+#[cfg(not(nv_rs_edu_guest))]
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_gsp_route_hwm_read(out: *mut u32, n: u32) -> u32 {
+    use nv_rs_core::rmapi::cpu_rm_fast_ctrl::CpuRmFastCtrlState;
+    if out.is_null() {
+        return 0;
+    }
+    let routes = (&*ptr::addr_of!(GSP_ROUTES)).fill();
+    let fb = (&*ptr::addr_of!(GSP_FB_ALLOC)).alloc_fill();
+    let fast_ptr = CPU_RM_FAST_CTRL;
+    let fast = CpuRmFastCtrlState::fill_of(if fast_ptr.is_null() { None } else { Some(&*fast_ptr) });
+    // Straight into `out`, table by table: no staging array (its zeroing would be a memset).
+    let limit = (n as usize / 3).min(GSP_ROUTE_HWM_TABLES) * 3;
+    let mut i = 0usize;
+    for f in routes.iter().chain(core::iter::once(&fb)).chain(fast.iter()) {
+        if i + 3 > limit {
+            break;
+        }
+        *out.add(i) = f.now;
+        *out.add(i + 1) = f.peak;
+        *out.add(i + 2) = f.cap;
+        i += 3;
+    }
+    i as u32
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn cpu_rm_fast_ctrl_free() {
@@ -22942,6 +22986,10 @@ mod two_session_gr_tests {
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_vidmem_resolved_set(mode: u32) { crate::uvm_node::test_resolved_set(mode) }
     #[no_mangle]
+    extern "C" fn nv_rs_uvm_pt_pool_hwm_note(pages: u32) { crate::uvm_node::test_pool_hwm_note(pages) }
+    #[no_mangle]
+    extern "C" fn nv_rs_uvm_pt_pool_full_once(gpu_id: u32, fb_base: u64, in_use: u32) { crate::uvm_node::test_pool_full_once(gpu_id, fb_base, in_use) }
+    #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_probe_rounds(io: *mut c_void, round_ns: *mut u64, rounds: u32) -> i32 { crate::uvm_node::test_probe_rounds(io, round_ns, rounds) }
     #[no_mangle]
     extern "C" fn nv_rs_uvm_pt_auto_median_log(gpu_id: u32, mode: u32, reasons: u32, median_ns: u64, best_ns: u64, stores: u32, rounds: u32) { crate::uvm_node::test_auto_median_log(gpu_id, mode, reasons, median_ns, best_ns, stores, rounds) }
@@ -25203,6 +25251,56 @@ mod two_session_gr_tests {
                 gsp_free_client_roots(&mut *node_ptr, x.client);
                 assert!(xgpu_released().is_empty(), "failed flush must quarantine");
             }
+        }
+    }
+
+    /// `gsp_route_hwm`: `nv_rs_gsp_route_hwm_read` writes whole
+    /// `(now, peak, cap)` triples in `GSP_ROUTE_HWM_TABLES` order (the capacities name the
+    /// order), only as many as fit, nothing through a null pointer; an object tracked through
+    /// `GSP_ROUTES` shows in the objects triple.
+    #[test]
+    fn gsp_route_hwm_read_writes_whole_triples_in_table_order() {
+        let _lock = crate::test_lock::lock();
+        use nv_rs_core::rmapi::cpu_rm_fast_ctrl::{
+            MAX_FAST_CHANNELS, MAX_FAST_DESCENDANTS, MAX_FAST_TSGS,
+        };
+        use nv_rs_core::rmapi::gsp_route::{
+            MAX_GSP_BAR1_MAPS, MAX_GSP_CHANNELS, MAX_GSP_CLIENTS, MAX_GSP_FB_ALLOCS,
+            MAX_GSP_MEMORIES, MAX_GSP_OBJECTS, MAX_GSP_TSGS, MAX_GSP_VASPACES,
+        };
+        const N: usize = 3 * GSP_ROUTE_HWM_TABLES;
+        assert_eq!(GSP_ROUTE_HWM_TABLES, 11, "uvm_node.c names 11 tables");
+        let caps = [
+            MAX_GSP_CLIENTS,
+            MAX_GSP_OBJECTS,
+            MAX_GSP_MEMORIES,
+            MAX_GSP_CHANNELS,
+            MAX_GSP_TSGS,
+            MAX_GSP_VASPACES,
+            MAX_GSP_BAR1_MAPS,
+            MAX_GSP_FB_ALLOCS,
+            MAX_FAST_CHANNELS,
+            MAX_FAST_TSGS,
+            MAX_FAST_DESCENDANTS,
+        ];
+        let (client, object) = (0xc1d0_7a01u32, 0x5c7a_0001u32);
+        unsafe {
+            assert!((&mut *ptr::addr_of_mut!(GSP_ROUTES)).track_object(client, object, 0x7a00, 0x0040));
+            let mut v = [0xdead_beefu32; N + 2];
+            assert_eq!(nv_rs_gsp_route_hwm_read(v.as_mut_ptr(), v.len() as u32), N as u32);
+            assert_eq!(v[N..], [0xdead_beef; 2]);
+            for (t, cap) in v[..N].chunks(3).zip(caps) {
+                assert_eq!(t[2] as usize, cap, "{v:?}");
+                assert!(t[0] <= t[2] && t[1] <= t[2], "{t:?}");
+            }
+            assert!(v[3] >= 1 && v[4] >= v[3], "objects now {} peak {}", v[3], v[4]);
+            (&mut *ptr::addr_of_mut!(GSP_ROUTES)).remove_object(client, object);
+            let mut short = [0xdead_beefu32; 5];
+            assert_eq!(nv_rs_gsp_route_hwm_read(short.as_mut_ptr(), 5), 3);
+            assert_eq!(short[..3], v[..3]);
+            assert_eq!(short[3..], [0xdead_beef; 2]);
+            assert_eq!(nv_rs_gsp_route_hwm_read(short.as_mut_ptr(), 2), 0);
+            assert_eq!(nv_rs_gsp_route_hwm_read(ptr::null_mut(), N as u32), 0);
         }
     }
 

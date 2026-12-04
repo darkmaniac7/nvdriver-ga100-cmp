@@ -134,6 +134,7 @@ static DEFINE_MUTEX(nv_rs_rmapi_lock);
  *   nv_rs_rmapi_lock -> rm_api -> nv_rs_hbm_slots[i].lock (gpu_owner.c) ->
  *   nv_rs_gsp_rpc_mutex (a session end's teardown_gsp_rm; rm_api only when the runtime
  *   kthread's deactivate_runtime ends the session)
+ *   kernel_param_lock (a read of the gsp_route_hwm status, uvm_node.c) -> nv_rs_rmapi_lock
  *   kernel_param_lock (ga100_hbm_ndiv) or a sysfs store (hbm_ndiv) ->
  *   nv_rs_hbm_slots[i].lock -> nv_rs_gsp_rpc_mutex (the HBM apply paths; the HBM backoff
  *   work also takes the slot lock first). Neither the apply paths nor the backoff work take

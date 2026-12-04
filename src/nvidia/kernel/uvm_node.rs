@@ -65,6 +65,8 @@ extern "C" {
     fn nv_rs_uvm_pt_probe_light(io: *mut c_void, best_ns: *mut u64) -> i32;
     fn nv_rs_uvm_pt_auto_log(gpu_id: u32, mode: u32, reasons: u32, best_ns: u64, stores: u32);
     fn nv_rs_uvm_pt_probe_rounds(io: *mut c_void, round_ns: *mut u64, rounds: u32) -> i32;
+    fn nv_rs_uvm_pt_pool_hwm_note(pages: u32);
+    fn nv_rs_uvm_pt_pool_full_once(gpu_id: u32, fb_base: u64, in_use: u32);
     fn nv_rs_uvm_pt_auto_median_log(
         gpu_id: u32,
         mode: u32,
@@ -2635,7 +2637,8 @@ const PT_DIAG_TREE_DESTROY: u32 = 0x00a2;
 ///   d = dead trees << 1 | chunk returned to GSP_FB_ALLOC.
 const PT_DIAG_POOL_SHUTDOWN: u32 = 0x00a3;
 /// `0x00a4` first sysmem fallback because the pool is full: a = gpu_id, b = FB base,
-///   c = pages in use.
+///   c = pages in use. Ungated by `gsp_debug`, the load's first one also prints a line
+///   (`nv_rs_uvm_pt_pool_full_once`, printed once ungated by `gsp_debug`).
 const PT_DIAG_POOL_FULL: u32 = 0x00a4;
 /// `0x00a5` page-table pool I/O of a tree, at its destroy (trees that touched a pool):
 ///   a = gpu_id << 32 | leaf_4k_sysmem << 3 | mode << 1 | dead, b = BAR1 stores into pool pages,
@@ -3366,6 +3369,22 @@ fn pt_pool_note_auto_off(p: &mut VidPtPool, gpu_id: u32, session: u64) {
     p.auto_off = true;
 }
 
+/// Most pool pages in use at once in any pool since load: the `uvm_pt_pool_hwm` status
+/// (uvm_node.c), which [`pt_pool_note_in_use`] raises. Guarded by `nv_rs_uvm_lock`.
+static mut PT_POOL_HWM: u32 = 0;
+
+/// A pool now has `in_use` pages handed out: past the since-load mark, the mark and the
+/// `uvm_pt_pool_hwm` status rise (one C call per new mark, at most `PT_POOL_PAGES` per load).
+/// Caller holds `nv_rs_uvm_lock`.
+#[inline]
+fn pt_pool_note_in_use(in_use: u32) {
+    let hwm = unsafe { &mut *ptr::addr_of_mut!(PT_POOL_HWM) };
+    if in_use > *hwm {
+        *hwm = in_use;
+        unsafe { nv_rs_uvm_pt_pool_hwm_note(in_use) };
+    }
+}
+
 /// A zeroed page of the pool: `(FB address, __iomem address)`. `None` when the pool is gone
 /// or full (the caller falls back to sysmem). Caller holds `nv_rs_uvm_lock`.
 fn pt_pool_alloc(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
@@ -3373,6 +3392,7 @@ fn pt_pool_alloc(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
     let Some(index) = p.pages.alloc() else {
         if !p.full_noted {
             p.full_noted = true;
+            unsafe { nv_rs_uvm_pt_pool_full_once(gpu_id, p.fb_base, p.pages.in_use()) };
             unsafe {
                 nv_rs_gsp_diag(
                     PT_DIAG_POOL_FULL,
@@ -3394,6 +3414,7 @@ fn pt_pool_alloc(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
     // Zeroed (and drained, wmb) before any PDE can point at it.
     unsafe { nv_rs_uvm_pt_io_zero(io_page) };
     pt_pool_note_zero();
+    pt_pool_note_in_use(p.pages.in_use());
     Some((pt_pool::page_addr(p.fb_base, index), io_page))
 }
 
@@ -6222,8 +6243,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 pub(crate) use tests::{
     test_alloc_pt_page, test_auto_log, test_auto_median_log, test_bar1_store_probe,
     test_carve_refused, test_fake_carve_scrubber, test_fb_carve_top_down, test_gpu_bar1,
-    test_hypervisor_present, test_probe_light, test_probe_rounds, test_probe_uc, test_probe_wc,
-    test_pt_4k_sysmem, test_resolved_set,
+    test_hypervisor_present, test_pool_full_once, test_pool_hwm_note, test_probe_light,
+    test_probe_rounds, test_probe_uc, test_probe_wc, test_pt_4k_sysmem, test_resolved_set,
     test_pt_io_flush, test_pt_io_read64, test_pt_io_write64, test_pt_io_write64_batch,
     test_pt_io_zero, test_pt_io_zero_qwords, test_pt_ioremap,
     test_pt_iounmap, test_pt_vidmem_mode, test_write64,
@@ -6894,6 +6915,54 @@ mod tests {
             assert!(best_ns <= median_ns);
         }
         env().calls.push(EnvCall::AutoMedianLog(mode, reasons, median_ns));
+    }
+
+    /// What `nv_rs_uvm_pt_pool_hwm_note` (the `uvm_pt_pool_hwm` status) was given.
+    static POOL_HWM_NOTES: std::sync::Mutex<std::vec::Vec<u32>> =
+        std::sync::Mutex::new(std::vec::Vec::new());
+    /// What `nv_rs_uvm_pt_pool_full_once` (the ungated pool-full line) was given.
+    static POOL_FULL_ONCE: std::sync::Mutex<std::vec::Vec<(u32, u64, u32)>> =
+        std::sync::Mutex::new(std::vec::Vec::new());
+
+    pub(crate) fn test_pool_hwm_note(pages: u32) {
+        POOL_HWM_NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(pages);
+    }
+
+    pub(crate) fn test_pool_full_once(gpu_id: u32, fb_base: u64, in_use: u32) {
+        POOL_FULL_ONCE.lock().unwrap_or_else(|e| e.into_inner()).push((gpu_id, fb_base, in_use));
+    }
+
+    /// `uvm_pt_pool_hwm` rises with the pages a pool hands out, one C call
+    /// per new mark, and never falls when pages come back; a full pool's first sysmem fallback
+    /// reports once (the ungated pr_info_once line) beside diag 0x00a4.
+    #[test]
+    fn pool_hwm_status_rises_once_per_mark_and_a_full_pool_reports_its_first_fallback() {
+        let _g = RealPtGuard::start();
+        let pool = FakePool::install();
+        unsafe { *ptr::addr_of_mut!(PT_POOL_HWM) = 0 };
+        POOL_HWM_NOTES.lock().unwrap().clear();
+        POOL_FULL_ONCE.lock().unwrap().clear();
+        rmapi_node::test_trace::clear_diags();
+        let _a = pt_pool_alloc(FAKE_POOL_GPU, FAKE_POOL_SESSION).expect("page");
+        let b = pt_pool_alloc(FAKE_POOL_GPU, FAKE_POOL_SESSION).expect("page");
+        assert_eq!(*POOL_HWM_NOTES.lock().unwrap(), [1, 2]);
+        pt_pool_free(FAKE_POOL_GPU, FAKE_POOL_SESSION, b.0);
+        assert_eq!(pool.in_use(), 1);
+        let _b = pt_pool_alloc(FAKE_POOL_GPU, FAKE_POOL_SESSION).expect("page");
+        assert_eq!(*POOL_HWM_NOTES.lock().unwrap(), [1, 2], "back at 2: no new mark");
+        while pt_pool_alloc(FAKE_POOL_GPU, FAKE_POOL_SESSION).is_some() {}
+        let notes = POOL_HWM_NOTES.lock().unwrap().clone();
+        assert_eq!(notes.len(), pt_pool::PT_POOL_PAGES as usize);
+        assert!(notes.windows(2).all(|w| w[1] == w[0] + 1));
+        assert_eq!(notes.last(), Some(&pt_pool::PT_POOL_PAGES));
+        assert_eq!(unsafe { *ptr::addr_of!(PT_POOL_HWM) }, pt_pool::PT_POOL_PAGES);
+        let full = [(FAKE_POOL_GPU, FAKE_POOL_FB_BASE, pt_pool::PT_POOL_PAGES)];
+        assert_eq!(*POOL_FULL_ONCE.lock().unwrap(), full);
+        assert!(pt_pool_alloc(FAKE_POOL_GPU, FAKE_POOL_SESSION).is_none());
+        assert_eq!(*POOL_FULL_ONCE.lock().unwrap(), full, "once per pool");
+        let diags = rmapi_node::test_trace::take_diags();
+        assert_eq!(diags.iter().filter(|d| d.0 == PT_DIAG_POOL_FULL).count(), 1);
+        drop(pool);
     }
 
     /// `Some(family)` of the fake GPU's GSP-RM session while a FakeGpuEnv is live (the family

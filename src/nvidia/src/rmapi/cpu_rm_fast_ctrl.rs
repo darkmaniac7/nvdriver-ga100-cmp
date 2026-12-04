@@ -10,6 +10,7 @@
 //! or `.rodata` footprint, all-zero valid initial state, and strict ownership validation
 //! with automatic fallback to GSP-RM for any unrecognized class, engine, or architecture.
 
+use crate::rmapi::gsp_route::{raise_peak, TableFill};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -542,7 +543,13 @@ pub struct CpuRmFastCtrlState {
     tsgs_hwm: usize,
     descendants: [FastDescendant; MAX_FAST_DESCENDANTS],
     descendants_hwm: usize,
+    /// Since-load peaks of the three `*_hwm` marks (channels, TSGs, descendants) for the
+    /// `gsp_route_hwm` status; written only where a mark grows, kept by [`Self::clear`].
+    peaks: [usize; FAST_FILL_TABLES],
 }
+
+/// Tables in [`CpuRmFastCtrlState::fill`], in its order.
+pub const FAST_FILL_TABLES: usize = 3;
 
 impl CpuRmFastCtrlState {
     pub const fn new() -> Self {
@@ -554,7 +561,26 @@ impl CpuRmFastCtrlState {
             tsgs_hwm: 0,
             descendants: [FastDescendant::EMPTY; MAX_FAST_DESCENDANTS],
             descendants_hwm: 0,
+            peaks: [0; FAST_FILL_TABLES],
         }
+    }
+
+    /// The `gsp_route_hwm` fill of the channel, TSG and descendant tables.
+    pub fn fill(&self) -> [TableFill; FAST_FILL_TABLES] {
+        Self::fill_of(Some(self))
+    }
+
+    /// [`Self::fill`] of `state`, or of an empty state (capacities only) before one exists.
+    pub fn fill_of(state: Option<&Self>) -> [TableFill; FAST_FILL_TABLES] {
+        let (now, peaks) = match state {
+            Some(s) => ([s.channels_hwm, s.tsgs_hwm, s.descendants_hwm], s.peaks),
+            None => ([0; FAST_FILL_TABLES], [0; FAST_FILL_TABLES]),
+        };
+        [
+            TableFill::of(now[0], peaks[0], MAX_FAST_CHANNELS),
+            TableFill::of(now[1], peaks[1], MAX_FAST_TSGS),
+            TableFill::of(now[2], peaks[2], MAX_FAST_DESCENDANTS),
+        ]
     }
 
     #[inline]
@@ -810,6 +836,7 @@ impl CpuRmFastCtrlState {
         } else if self.channels_hwm < MAX_FAST_CHANNELS {
             self.channels[self.channels_hwm] = meta;
             self.channels_hwm += 1;
+            raise_peak(&mut self.peaks[0], self.channels_hwm);
             if eff_mirrored {
                 self.mirror_gsp_chid(gpu_id, chid);
             }
@@ -932,6 +959,7 @@ impl CpuRmFastCtrlState {
         } else if self.tsgs_hwm < MAX_FAST_TSGS {
             self.tsgs[self.tsgs_hwm] = meta;
             self.tsgs_hwm += 1;
+            raise_peak(&mut self.peaks[1], self.tsgs_hwm);
             return true;
         }
         false
@@ -986,6 +1014,7 @@ impl CpuRmFastCtrlState {
         } else if self.tsgs_hwm < MAX_FAST_TSGS {
             self.tsgs[self.tsgs_hwm] = meta;
             self.tsgs_hwm += 1;
+            raise_peak(&mut self.peaks[1], self.tsgs_hwm);
         }
     }
 
@@ -1044,6 +1073,7 @@ impl CpuRmFastCtrlState {
         } else if self.descendants_hwm < MAX_FAST_DESCENDANTS {
             self.descendants[self.descendants_hwm] = entry;
             self.descendants_hwm += 1;
+            raise_peak(&mut self.peaks[2], self.descendants_hwm);
             true
         } else {
             false
@@ -1372,6 +1402,26 @@ mod tests {
         assert_eq!(resolve_descendant_engine_id(0xc6b5, &p), None);
         assert_eq!(resolve_descendant_engine_id(0xc6b5, &[0u8; 4]), None);
         assert_eq!(resolve_descendant_engine_id(0xc6b0, &p), None);
+    }
+
+    /// `gsp_route_hwm`: the fast-control fill reads each mark now, the
+    /// most in use since load and the capacity; frees, trims and `clear` keep the peaks. Before
+    /// the state exists only the capacities read.
+    #[test]
+    fn fast_fill_peaks_follow_growth_and_survive_clear() {
+        let caps = [MAX_FAST_CHANNELS, MAX_FAST_TSGS, MAX_FAST_DESCENDANTS];
+        assert_eq!(CpuRmFastCtrlState::fill_of(None), caps.map(|c| TableFill::of(0, 0, c)));
+        let mut st = CpuRmFastCtrlState::new();
+        assert_eq!(st.fill(), caps.map(|c| TableFill::of(0, 0, c)));
+        let cli = 0xc1d0_0007;
+        let ch = 0x5c00_001a;
+        for k in 0..5u32 {
+            assert!(st.track_descendant(cli, ch, 0x5c00_0100 + k, 0x0200, 0xc6c0, 0x1));
+        }
+        assert_eq!(st.fill()[2], TableFill::of(5, 5, MAX_FAST_DESCENDANTS));
+        st.clear();
+        assert_eq!(st.fill()[2], TableFill::of(0, 5, MAX_FAST_DESCENDANTS));
+        assert_eq!(st.fill()[0].peak, 0);
     }
 
     #[test]
