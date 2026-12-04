@@ -3533,6 +3533,46 @@ mod tests {
         }
     }
 
+    /// `vram_scrub_bg_lanes=1`: the
+    /// background takes the one highest ready lane and leaves every other ready lane, the
+    /// lowest always among them, to synchronous hand-outs; a CLEAN miss still opens every ready
+    /// lane, and a lone ready lane still serves both. The round plan depends on the ready
+    /// lanes only, so one lane holds at most two 128 MiB rounds outstanding where two lanes
+    /// held twice that.
+    #[test]
+    fn background_one_lane() {
+        const MIB: u64 = 1 << 20;
+        // GA100's eight scrub lanes (vram_scrub_ce_lanes=8).
+        assert_eq!(bg_lane_mask(0xff, 1, false), 0x80);
+        assert_eq!(bg_lane_mask(0x7f, 1, false), 0x40);
+        assert_eq!(bg_lane_mask(0x0f, 1, false), 0x08);
+        assert_eq!(bg_lane_mask(0x03, 1, false), 0x02);
+        assert_eq!(bg_lane_mask(0x81, 1, false), 0x80);
+        assert_eq!(bg_lane_mask(0x04, 1, false), 0x04);
+        assert_eq!(bg_lane_mask(0xff, 1, true), 0xff);
+        assert_eq!(bg_lane_mask(0, 1, false), 0);
+        assert_eq!(bg_round_plan(0x80), (64 * MIB, 1));
+        for ready in 0u8..=255 {
+            let one = bg_lane_mask(ready, 1, false);
+            assert_eq!(bg_lane_mask(ready, 1, true), ready);
+            if ready.count_ones() <= 1 {
+                assert_eq!(one, ready);
+                assert_eq!(bg_round_plan(ready), (SCRUB_BG_LAUNCH_BYTES, 1));
+                continue;
+            }
+            let highest = 1u8 << (7 - ready.leading_zeros());
+            let lowest = ready & ready.wrapping_neg();
+            assert_eq!(one, highest, "ready {ready:#x}");
+            assert_eq!(one & lowest, 0, "ready {ready:#x}");
+            assert_eq!(bg_lane_mask(ready, 2, false) & one, one, "ready {ready:#x}");
+            assert_eq!(
+                bg_round_plan(ready),
+                (SCRUB_BG_ROUND_BYTES, SCRUB_BG_ROUNDS_PER_LANE)
+            );
+            assert_eq!((SCRUB_BG_ROUND_BYTES, SCRUB_BG_ROUNDS_PER_LANE), (128 * MIB, 2));
+        }
+    }
+
     #[test]
     fn background_lanes_rounds_sleep_and_fates() {
         const MIB: u64 = 1 << 20;

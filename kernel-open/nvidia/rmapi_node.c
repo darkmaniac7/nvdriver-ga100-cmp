@@ -50,6 +50,7 @@
 #include "rmapi_bar1_rule.h"
 #include "rmapi_fb_bg_cpu.h"
 #include "rmapi_node.h"
+#include "rmapi_prepin.h"
 #include "rmapi_sysmem_chunk.h"
 
 struct nv_rs_rmapi_gpu {
@@ -124,7 +125,9 @@ static DEFINE_MUTEX(nv_rs_rmapi_lock);
  *
  *   nv_rs_rmapi_lock -> nv_rs_uvm_lock (uvm_node.c) -> nv_rs_gsp_rpc_mutex (GspRpcGuard)
  *   nv_rs_rmapi_lock -> rm_api (gpu_owner.c) -> nv_rs_gsp_rpc_mutex -> spinlocks
- *   nv_rs_rmapi_lock -> mmap_lock (class 0x71 pins user pages under this lock)
+ *   nv_rs_rmapi_lock -> mmap_lock (class 0x71 pins user pages under this lock; with
+ *   pin_mode=1 the RM ioctl pins them first with no lock of this driver held, and only a
+ *   fallback pins under this lock, rmapi_prepin.h)
  *   mmap_lock -> nv_rs_uvm_lock (UVM mmap and vm_ops->close)
  *   nv_rs_rmapi_lock -> nv_rs_fb_scrub_window_lock -> nv_rs_gsp_rpc_mutex (a VRAM scrub
  *   window; a prescrub takes the window lock without nv_rs_rmapi_lock)
@@ -599,6 +602,154 @@ struct nv_rs_sysmem_alloc_note {
 static inline u64 nv_rs_sat32(u64 v)
 {
     return v > 0xffffffffULL ? 0xffffffffULL : v;
+}
+
+/*
+ * Opt-in host-path controls (rmapi_prepin.h): pin_mode and lazy_gpu_access, both
+ * load-time only. Every path they add is guarded by nv_rs_pin_mode_on,
+ * nv_rs_lazy_gpu_access_on, and nv_rs_pin_timed (gsp_debug), keeping defaults unchanged.
+ */
+static unsigned int pin_mode;
+module_param(pin_mode, uint, 0444);
+MODULE_PARM_DESC(pin_mode,
+                 "Pinning of class 0x71 user pages (default 0 = under the RM lock, pin_user_pages_fast in 1024-page chunks into a zeroed array; 1 = before the RM lock, one pin_user_pages call under one mmap_read_lock into an unzeroed array; other values act as 0)");
+
+static bool lazy_gpu_access;
+module_param(lazy_gpu_access, bool, 0444);
+MODULE_PARM_DESC(lazy_gpu_access,
+                 "Collect the GPU device nodes the caller holds open (a walk of its file descriptors) only for NV01_DEVICE_0 allocations, the one request that reads them (default: off = on every RM ioctl)");
+
+static noinline void nv_rs_pin_mode_unknown(unsigned int mode)
+{
+    pr_warn_once("nvidia_rs: pin_mode=%u is not implemented; using 0\n", mode);
+}
+
+static inline bool nv_rs_pin_mode_on(void)
+{
+    unsigned int mode = READ_ONCE(pin_mode);
+
+    if (likely(mode == 0))
+        return false;
+    if (mode == 1)
+        return true;
+    nv_rs_pin_mode_unknown(mode);
+    return false;
+}
+
+static inline bool nv_rs_lazy_gpu_access_on(void)
+{
+    return unlikely(READ_ONCE(lazy_gpu_access));
+}
+
+/* gsp_debug: the timing of class 0x71 records (diag 0x003e and the sysmem_pin line). */
+static inline bool nv_rs_pin_timed(void)
+{
+    return unlikely(nv_rs_gsp_debug_enabled());
+}
+
+/* gsp_debug only: class 0x71 records and where their pinning went, printed at module unload
+ * on the sysmem_pin line (nv_rs_sysmem_pin_report). */
+enum nv_rs_pin_counter {
+    NV_RS_PINC_RECORDS,       /* records made */
+    NV_RS_PINC_PAGES,         /* their pages */
+    NV_RS_PINC_ARRAY_NS,      /* their page arrays: kvzalloc (pin_mode=0) or kvmalloc (1) */
+    NV_RS_PINC_PIN_NS,        /* their pins: the chunk loop under the lock, or the early pin */
+    NV_RS_PINC_PIN_CALLS,     /* pin_user_pages_fast or pin_user_pages calls of those pins */
+    NV_RS_PINC_PREPIN_TAKEN,  /* records the RM call took from an early pin */
+    NV_RS_PINC_PREPIN_UNUSED, /* early pins nobody took, released at the ioctl's exit */
+    NV_RS_PINC_PREPIN_FAILED, /* early pins that came back empty or short (undone at once) */
+    NV_RS_PINC_COUNT
+};
+static atomic64_t nv_rs_pinc[NV_RS_PINC_COUNT];
+
+/* pin_mode=1: the slot of the RM ioctl whose nv_rs_rmapi_execute runs now. Set and cleared
+ * under nv_rs_rmapi_lock around that one call (nv_rs_rmapi_ioctl), so only
+ * nv_rs_rmapi_os_lock_user_pages of that call reads it; nv_rs_prepin_take also checks the
+ * task. */
+static struct nv_rs_prepin *nv_rs_prepin_current;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+#define nv_rs_pin_user_pages(start, nr_pages, gup_flags, pages) \
+    pin_user_pages(start, nr_pages, gup_flags, pages)
+#else
+#define nv_rs_pin_user_pages(start, nr_pages, gup_flags, pages) \
+    pin_user_pages(start, nr_pages, gup_flags, pages, NULL)
+#endif
+
+/* rmapi_prepin.h hook: os-mlock.c os_lock_user_pages of stock, into a record. The page array
+ * is not zeroed: a full pin writes every entry, and a short one is undone here. The flags are
+ * nv_rs_rmapi_os_lock_user_pages's (FOLL_LONGTERM: a GPU DMA pin leaves CMA and movable
+ * zones). __GFP_NOWARN: a failure only sends the request to the pin under the lock, which
+ * asks again and warns as before. */
+static struct nv_rs_rmapi_alloc *nv_rs_prepin_pin(u64 address, u64 count, bool writable,
+                                                  u64 *array_ns, u64 *pin_ns)
+{
+    struct mm_struct *mm = current->mm;
+    struct nv_rs_rmapi_alloc *alloc;
+    unsigned int gup_flags = writable ? FOLL_WRITE : 0;
+    bool timed = nv_rs_pin_timed();
+    u64 t0 = 0, t1 = 0;
+    long got;
+#ifdef FOLL_LONGTERM
+    gup_flags |= FOLL_LONGTERM;
+#endif
+
+    if (!mm || count > (u64)LONG_MAX)
+        return NULL;
+    if (timed)
+        t0 = ktime_get_ns();
+    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL | __GFP_NOWARN);
+    if (!alloc)
+        goto failed;
+    memset(alloc, 0, offsetof(struct nv_rs_rmapi_alloc, pages));
+    if (timed)
+        t1 = ktime_get_ns();
+    mmap_read_lock(mm);
+    got = nv_rs_pin_user_pages((unsigned long)address, (unsigned long)count, gup_flags,
+                               alloc->pages);
+    mmap_read_unlock(mm);
+    if (timed) {
+        *array_ns = t1 - t0;
+        *pin_ns = ktime_get_ns() - t1;
+    }
+    if (got == (long)count)
+        return alloc;
+    if (got > 0)
+        unpin_user_pages(alloc->pages, (unsigned long)got);
+    kvfree(alloc);
+failed:
+    if (timed)
+        atomic64_inc(&nv_rs_pinc[NV_RS_PINC_PREPIN_FAILED]);
+    return NULL;
+}
+
+/* rmapi_prepin.h hook: an early pin nobody took. Its pages never reached a device, so they
+ * are unpinned clean. */
+static void nv_rs_prepin_unpin(struct nv_rs_rmapi_alloc *record, u64 count)
+{
+    unpin_user_pages(record->pages, (unsigned long)count);
+    kvfree(record);
+}
+
+/* pin_mode=1, once nv_rs_rmapi_prepare let the request through: the early pin of an
+ * NV_ESC_RM_ALLOC_MEMORY of class 0x71, before the parameter copy and the lock. */
+static noinline void nv_rs_prepin_ioctl_begin(struct nv_rs_prepin *slot, u32 command,
+                                              bool control_node, const u8 *top, size_t size)
+{
+    u64 address = 0, count = 0;
+    bool writable = false;
+
+    if (!nv_rs_prepin_plan(command, control_node, top, size, &address, &count, &writable))
+        return;
+    nv_rs_prepin_begin(slot, current, address, count, writable,
+                       READ_ONCE(nv_rs_rmapi_alloc_total), nv_rs_rmapi_total_max_pages());
+}
+
+/* pin_mode=1, at the ioctl's out: label: an early pin nobody took is released. */
+static noinline void nv_rs_prepin_ioctl_end(struct nv_rs_prepin *slot)
+{
+    if (nv_rs_prepin_end(slot) && nv_rs_pin_timed())
+        atomic64_inc(&nv_rs_pinc[NV_RS_PINC_PREPIN_UNUSED]);
 }
 
 /*
@@ -1276,6 +1427,37 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
     kvfree(alloc);
 }
 
+/* gsp_debug only: how one class 0x71 record was pinned. */
+struct nv_rs_pin_note {
+    u64 array_ns; /* the page array's allocation */
+    u64 pin_ns;   /* the pin: the chunk loop under the lock, or the early pin with its mmap_lock */
+    u64 calls;    /* pin_user_pages_fast calls, or 1 (the early pin_user_pages) */
+    bool early;   /* pin_mode=1 pinned it before nv_rs_rmapi_lock */
+};
+
+/* gsp_debug only (beside the 0x003a/0x003b sysmem diags): one class 0x71 record.
+ * The sysmem_pin counters take every record; records of 512 pages or more also get diag
+ * 0x003e: a = token; b = pages | early pin << 48 | writable << 49; c = pin ns << 32 | page
+ * array ns (each saturates at 2^32 - 1); d = pin calls. pin ns is the time the request spent
+ * pinning: under nv_rs_rmapi_lock with pin_mode=0, before it with pin_mode=1. */
+static noinline void nv_rs_pin_report(const struct nv_rs_rmapi_alloc *alloc,
+                                      const struct nv_rs_pin_note *note)
+{
+    atomic64_inc(&nv_rs_pinc[NV_RS_PINC_RECORDS]);
+    atomic64_add((s64)alloc->count, &nv_rs_pinc[NV_RS_PINC_PAGES]);
+    atomic64_add((s64)note->array_ns, &nv_rs_pinc[NV_RS_PINC_ARRAY_NS]);
+    atomic64_add((s64)note->pin_ns, &nv_rs_pinc[NV_RS_PINC_PIN_NS]);
+    atomic64_add((s64)note->calls, &nv_rs_pinc[NV_RS_PINC_PIN_CALLS]);
+    if (note->early)
+        atomic64_inc(&nv_rs_pinc[NV_RS_PINC_PREPIN_TAKEN]);
+    if (alloc->count < NV_RS_SYSMEM_CHUNK_PAGES)
+        return;
+    nv_rs_gsp_diag(0x003e, alloc->token,
+                   alloc->count | ((u64)note->early << 48) | ((u64)alloc->writable << 49),
+                   (nv_rs_sat32(note->pin_ns) << 32) | nv_rs_sat32(note->array_ns),
+                   note->calls);
+}
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly. */
@@ -1285,6 +1467,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     u64 pinned = 0;
     u64 pool;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
+    bool timed = nv_rs_pin_timed();
+    struct nv_rs_pin_note note = { 0 };
+    u64 t0 = 0, t1 = 0;
 #ifdef FOLL_LONGTERM
     /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
     gup_flags |= FOLL_LONGTERM;
@@ -1311,22 +1496,48 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         if (nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - count)
             return NV_RS_STATUS_NO_MEMORY;
     }
-    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
-    if (!alloc)
-        return NV_RS_STATUS_NO_MEMORY;
+    /* pin_mode=1: the checks above ran under the lock as always; only now does the RM call
+     * take the ioctl's early pin, and only of exactly this range (rmapi_prepin.h). */
+    alloc = NULL;
+    if (nv_rs_pin_mode_on()) {
+        struct nv_rs_prepin *slot = nv_rs_prepin_current;
 
-    while (pinned < count) {
-        u64 remain = count - pinned;
-        int chunk = remain > 1024 ? 1024 : (int)remain;
-        int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                      chunk, gup_flags, &alloc->pages[pinned]);
-        if (got <= 0) {
-            if (pinned > 0)
-                unpin_user_pages(alloc->pages, pinned);
-            kvfree(alloc);
-            return NV_RS_STATUS_INVALID_ADDRESS;
+        alloc = nv_rs_prepin_take(slot, current, address, count, writable);
+        if (alloc && timed) {
+            note.array_ns = slot->array_ns;
+            note.pin_ns = slot->pin_ns;
+            note.calls = 1;
+            note.early = true;
         }
-        pinned += (u64)got;
+    }
+    if (!alloc) {
+        if (timed)
+            t0 = ktime_get_ns();
+        alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+        if (!alloc)
+            return NV_RS_STATUS_NO_MEMORY;
+        if (timed)
+            t1 = ktime_get_ns();
+
+        while (pinned < count) {
+            u64 remain = count - pinned;
+            int chunk = remain > 1024 ? 1024 : (int)remain;
+            int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
+                                          chunk, gup_flags, &alloc->pages[pinned]);
+            if (got <= 0) {
+                if (pinned > 0)
+                    unpin_user_pages(alloc->pages, pinned);
+                kvfree(alloc);
+                return NV_RS_STATUS_INVALID_ADDRESS;
+            }
+            pinned += (u64)got;
+            if (timed)
+                note.calls++;
+        }
+        if (timed) {
+            note.array_ns = t1 - t0;
+            note.pin_ns = ktime_get_ns() - t1;
+        }
     }
 
     INIT_HLIST_NODE(&alloc->hnode);
@@ -1342,6 +1553,8 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     nv_rs_rmapi_user_pinned_total += count;
     nv_rs_rmapi_alloc_insert(alloc);
     *token = alloc->token;
+    if (timed)
+        nv_rs_pin_report(alloc, &note);
     return 0;
 }
 
@@ -2793,6 +3006,23 @@ enum nv_rs_uvm_sysmem_counter {
  * record pages when no record is left); full windows per contiguity class (2 MiB leaf / all
  * 64 KiB groups / 16-31 / 1-15 / none).
  */
+/* gsp_debug only, after the sysmem_alloc line: the class 0x71 records of the load
+ * (nv_rs_pin_counter): records, pages, ns of their page arrays and of their pins, pin calls,
+ * and with pin_mode=1 the early pins the RM call took, released unused, and that failed. */
+static noinline void nv_rs_sysmem_pin_report(void)
+{
+    u64 c[NV_RS_PINC_COUNT];
+    int i;
+
+    for (i = 0; i < NV_RS_PINC_COUNT; i++)
+        c[i] = (u64)atomic64_read(&nv_rs_pinc[i]);
+    pr_info("nvidia_rs: sysmem_pin pin_mode=%u lazy_gpu_access=%u records=%llu pages=%llu array_ns=%llu pin_ns=%llu pin_calls=%llu prepin_taken=%llu prepin_unused=%llu prepin_failed=%llu\n",
+            READ_ONCE(pin_mode), (unsigned int)READ_ONCE(lazy_gpu_access),
+            c[NV_RS_PINC_RECORDS], c[NV_RS_PINC_PAGES], c[NV_RS_PINC_ARRAY_NS],
+            c[NV_RS_PINC_PIN_NS], c[NV_RS_PINC_PIN_CALLS], c[NV_RS_PINC_PREPIN_TAKEN],
+            c[NV_RS_PINC_PREPIN_UNUSED], c[NV_RS_PINC_PREPIN_FAILED]);
+}
+
 void nv_rs_sysmem_pte_report(const u64 *uvm, u32 count);
 void nv_rs_sysmem_pte_report(const u64 *uvm, u32 count)
 {
@@ -2836,6 +3066,8 @@ void nv_rs_sysmem_pte_report(const u64 *uvm, u32 count)
             spc[NV_RS_SPC_BULK_PAGES], spc[NV_RS_SPC_CHUNK_NS], spc[NV_RS_SPC_INSERT_NS],
             spc[NV_RS_SPC_INSERT_PAGES], spc[NV_RS_SPC_INSERT_CALLS], uvm[NV_RS_UPC_PTE_NS],
             uvm[NV_RS_UPC_PTE_CALLS], uvm[NV_RS_UPC_TLB_NS], uvm[NV_RS_UPC_TLB_CALLS]);
+    if (nv_rs_pin_timed())
+        nv_rs_sysmem_pin_report();
 }
 
 void nv_rs_gsp_os_error_log(struct nv_rs_pci *pci, u32 xid, u32 chid, u32 runlist,
@@ -3720,6 +3952,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     bool admin = capable(CAP_SYS_ADMIN), nice = false,
          control_node = context->gpu < 0;
     struct nv_rs_rmapi_access access = { 0 };
+    struct nv_rs_prepin prepin = { 0 };
+    bool prepin_on = false;
     u32 gpu_access;
     int result, step;
 
@@ -3768,7 +4002,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = nv_rs_rmapi_export_dmabuf(file, top, request.size);
         goto copy_top;
     }
-    iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    /* lazy_gpu_access=1: only an NV01_DEVICE_0 allocation reads the mask; every other request
+     * gets NV_RS_GPU_ACCESS_NOT_COLLECTED, the empty one (rmapi_prepin.h). */
+    if (!nv_rs_lazy_gpu_access_on() ||
+        nv_rs_rmapi_gpu_access_wanted(request.command, top, request.size))
+        iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
     if (nv_rs_rmapi_ioctl_lock()) {
         if (top != top_inline)
             kfree(top);
@@ -3793,6 +4031,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (step == 1)
         goto copy_top;
+    /* pin_mode=1: the pages of a class 0x71 NV_ESC_RM_ALLOC_MEMORY are pinned here, with no
+     * lock held. From here on every exit goes through out:, which releases a pin the RM call
+     * did not take (rmapi_prepin.h). */
+    prepin_on = nv_rs_pin_mode_on();
+    if (prepin_on)
+        nv_rs_prepin_ioctl_begin(&prepin, request.command, control_node, top, request.size);
     if (length) {
         params = length <= sizeof(params_inline)
                      ? params_inline
@@ -3861,9 +4105,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     gpu_access = nv_rs_rmapi_gpu_access(&access);
+    if (prepin_on && prepin.record)
+        nv_rs_prepin_current = &prepin;
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, nice, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
+    if (prepin_on)
+        nv_rs_prepin_current = NULL;
     mutex_unlock(&nv_rs_rmapi_lock);
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
@@ -3900,6 +4148,8 @@ copy_top:
     if (copy_to_user(user, top, request.size))
         result = -EFAULT;
 out:
+    if (prepin_on)
+        nv_rs_prepin_ioctl_end(&prepin);
     kvfree(nested);
     if (params != params_inline)
         kvfree(params);

@@ -6,7 +6,7 @@ Usage:
   python3 tools/check_params.py <params.txt from ko_params.py>
 
 Accepts either a compiled .ko ELF64 module directly or a pre-extracted ko_params.py text dump.
-Verifies all 72 compiled parameters (type, default value, and sysfs permission), rejects any
+Verifies all 74 compiled parameters (type, default value, and sysfs permission), rejects any
 unpinned parameter, verifies absent parameters stay absent, and prints
 PARAMS_VERDICT=PASS|FAIL params=<N>.
 """
@@ -172,6 +172,8 @@ EXPECT = [
     ("vram_scrub_bg_seed_all", "bool", "N", "0444", "seed all background scrub slots"),
     ("vram_scrub_bg_cpu", "int", "-1 (0xffffffff)", "0444", "background scrub CPU placement (-1 = auto hybrid, -2 = unbound)"),
     ("vram_scrub_stats", "bool", "N", "0444", "VRAM scrub diagnostics"),
+    ("pin_mode", "uint", "0 (0x0)", "0444", "opt-in class 0x71 early user-page pinning before RM lock"),
+    ("lazy_gpu_access", "bool", "N", "0444", "opt-in descriptor walk only for NV01_DEVICE_0 alloc"),
     ("hopper_probe_flr", "bool", "N", "0444", "Hopper/Blackwell probe opt-in"),
     ("fsp_probe_only", "bool", "N", "0444", "Hopper/Blackwell probe opt-in"),
     ("gsp_abi", "uint", "620 (0x26c)", "0444", "existing, unchanged"),
@@ -218,7 +220,7 @@ ABSENT = [
     ("gsp_seq_legacy_poll", "seqpoll diagnostics not merged"),
 ]
 
-EXPECTED_TOTAL_PARAMS = 72
+EXPECTED_TOTAL_PARAMS = 74
 
 
 def main():

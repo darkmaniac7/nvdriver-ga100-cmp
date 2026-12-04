@@ -552,3 +552,154 @@ fn release_quarantines_cacheable_sysmem_when_l2_evict_fails() {
     assert_eq!(os_uncached.flushes, 0);
     assert_eq!(os_uncached.events.len(), 1);
 }
+
+/// The early pin's rule of `pin_mode=1` (kernel-open/nvidia/rmapi_prepin.h
+/// nv_rs_prepin_plan; tests/prepin-plan holds the C function to this one): the escape rule
+/// `execute_full` applies first, class 0x71, and the checks `os_descriptor` makes before the pin.
+fn os_descriptor_pin_plan(
+    escape: u32,
+    top: &[u8],
+    control_node: bool,
+) -> Option<super::memory::OsDescriptor> {
+    if escape != escape::RM_ALLOC_MEMORY {
+        return None;
+    }
+    if !matches!(
+        escape::route(escape, top.len(), control_node, 0),
+        escape::Route::Accept { .. }
+    ) {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes(top[at..at + 4].try_into().unwrap());
+    let quad = |at: usize| u64::from_le_bytes(top[at..at + 8].try_into().unwrap());
+    if word(12) != super::memory::CLASS_OS_DESCRIPTOR {
+        return None;
+    }
+    super::memory::os_descriptor(word(16), quad(24), quad(32)).ok()
+}
+
+/// `pin_mode=1` (kernel-open/nvidia/rmapi_prepin.h): over a grid of escape sizes, node kinds,
+/// classes, NVOS02 flags, addresses and limits, the early pin's rule names exactly the range,
+/// page count and write flag the node then asks `lock_user_pages` for (prepare, then execute,
+/// as the RM ioctl runs them), and no range where the node asks for none. Escapes other than
+/// `NV_ESC_RM_ALLOC_MEMORY` never plan a pin.
+#[test]
+fn os_descriptor_pin_plan_is_the_pin_the_node_asks_for() {
+    let flag_set = [
+        0x4000_1010u32, // cached, non-contiguous, writable: cudaHostRegister
+        0x4000_0000,
+        0x4020_1010, // READ_ONLY
+        0x4004_5010, // GPU cacheable, coherency 5
+        0x4400_1010, // protection unprotected
+        0x1010,      // flags 31:30 = 0
+        0x8000_1010, // flags 31:30 = 2
+        0x4000_1110, // location 1
+        0x4000_2010, // coherency 2
+        0x4000_1050,
+    ];
+    let addresses = [0x7f00_0020_0000u64, 0x7f00_0020_0001, 0x7f00_0020_0800, 0, 0x1000];
+    let limits = [0x1f_ffffu64, 0, 0xfff, 0x1000, 0x3ff_ffff, u64::MAX, u64::MAX - 1];
+    let (mut cases, mut planned) = (0usize, 0usize);
+    for &size in &[0x38usize, 0x30, 0x40] {
+        for &control_node in &[false, true] {
+            for &class in &[0x71u32, 0x3e, 0x40] {
+                for &flags in &flag_set {
+                    for &address in &addresses {
+                        for &limit in &limits {
+                            let mut request = std::vec![0u8; size];
+                            request[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+                            request[4..8].copy_from_slice(&0xc1d0_0002u32.to_le_bytes());
+                            request[8..12].copy_from_slice(&0xc1d0_0003u32.to_le_bytes());
+                            request[12..16].copy_from_slice(&class.to_le_bytes());
+                            request[16..20].copy_from_slice(&flags.to_le_bytes());
+                            if size >= 32 {
+                                request[24..32].copy_from_slice(&address.to_le_bytes());
+                            }
+                            if size >= 40 {
+                                request[32..40].copy_from_slice(&limit.to_le_bytes());
+                            }
+                            let plan = os_descriptor_pin_plan(
+                                escape::RM_ALLOC_MEMORY,
+                                &request,
+                                control_node,
+                            );
+                            let mut node = Box::new(Node::new());
+                            let mut os = Recorder {
+                                lock_status: status::NO_MEMORY.0,
+                                ..Recorder::default()
+                            };
+                            let call = Call {
+                                caller: Caller {
+                                    owner: 0x1001,
+                                    pid: 0,
+                                    admin: false,
+                                    nice: false,
+                                    gpu_access: 1,
+                                    pinned: false,
+                                },
+                                escape: escape::RM_ALLOC_MEMORY,
+                                control_node,
+                            };
+                            let _ = run(&mut node, &mut os, &call, &request, &mut Vec::new());
+                            let locks: Vec<&String> = os
+                                .events
+                                .iter()
+                                .filter(|event| event.starts_with("os lock-user-pages "))
+                                .collect();
+                            let want: Vec<String> = plan
+                                .iter()
+                                .map(|pin| {
+                                    format!(
+                                        "os lock-user-pages {:x} {:x} {} = 0",
+                                        pin.address,
+                                        pin.pages,
+                                        u8::from(pin.writable)
+                                    )
+                                })
+                                .collect();
+                            let got: Vec<String> = locks.iter().map(|e| (*e).clone()).collect();
+                            assert_eq!(
+                                got, want,
+                                "size {size:#x} control {control_node} class {class:#x} \
+                                 flags {flags:#x} address {address:#x} limit {limit:#x}"
+                            );
+                            if let Some(pin) = plan {
+                                assert_eq!(pin.address, address);
+                                assert_eq!(pin.pages, 1 + limit / 0x1000);
+                                assert_eq!(pin.writable, flags & 0x20_0000 == 0);
+                                planned += 1;
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Every planned pin is a 0x38-byte block of class 0x71 on a device node.
+    assert_eq!(cases, 3 * 2 * 3 * flag_set.len() * addresses.len() * limits.len());
+    assert!(planned > 0 && planned < cases / 18, "{planned} of {cases}");
+    // No other escape plans a pin, whatever the block holds.
+    let mut block = [0u8; 0x38];
+    block[12..16].copy_from_slice(&0x71u32.to_le_bytes());
+    block[16..20].copy_from_slice(&0x4000_1010u32.to_le_bytes());
+    block[24..32].copy_from_slice(&0x7f00_0020_0000u64.to_le_bytes());
+    block[32..40].copy_from_slice(&0x1f_ffffu64.to_le_bytes());
+    assert!(os_descriptor_pin_plan(escape::RM_ALLOC_MEMORY, &block, false).is_some());
+    for escape in [
+        escape::RM_ALLOC,
+        escape::RM_FREE,
+        escape::RM_CONTROL,
+        escape::RM_MAP_MEMORY,
+        escape::RM_UNMAP_MEMORY,
+        escape::RM_DUP_OBJECT,
+        0x28,
+        0,
+    ] {
+        for control_node in [false, true] {
+            assert!(os_descriptor_pin_plan(escape, &block, control_node).is_none());
+            assert!(os_descriptor_pin_plan(escape, &block[..0x30], control_node).is_none());
+        }
+    }
+    assert!(os_descriptor_pin_plan(escape::RM_ALLOC_MEMORY, &[], false).is_none());
+}

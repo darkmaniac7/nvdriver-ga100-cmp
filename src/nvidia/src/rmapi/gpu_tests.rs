@@ -135,6 +135,54 @@ fn device_block(client: u32) -> [u8; 56] {
     block
 }
 
+/// `lazy_gpu_access=1` (kernel-open/nvidia/rmapi_prepin.h): the RM ioctl walks the caller's
+/// descriptors only for an NV01_DEVICE_0 allocation and hands every other request
+/// NV_RS_GPU_ACCESS_NOT_COLLECTED, 0. That value is not u32::MAX, the mask kernel-internal
+/// callers pass to reach every GPU, and it grants no GPU: a device allocation that ever saw it
+/// would be refused on every minor, never let through. The requests around a device (the
+/// client, its subdevice, a class under the subdevice) answer the same with 0 as with the
+/// caller's real mask, so not collecting it for them changes no answer.
+#[test]
+fn gpu_access_not_collected_denies_and_is_not_all() {
+    const NOT_COLLECTED: u32 = 0;
+    assert_ne!(NOT_COLLECTED, u32::MAX);
+    for minor in [0u32, 1, 7, 31] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(minor)).unwrap();
+        node.gpu_open(minor).unwrap();
+        let open = caller(0, false, 1u32 << minor);
+        let lazy = caller(0, false, NOT_COLLECTED);
+        let client = root(&mut node, &lazy);
+        let block = device_block(client);
+        // Not collected: refused, also for an administrator, as without the node open.
+        assert_eq!(
+            alloc(&mut node, &lazy, client, CLASS_DEVICE, &block).0,
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(
+            alloc(&mut node, &caller(0, true, NOT_COLLECTED), client, CLASS_DEVICE, &block).0,
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        // Every other minor's bit is not this GPU's.
+        assert_eq!(
+            alloc(&mut node, &caller(0, false, !(1u32 << minor)), client, CLASS_DEVICE, &block).0,
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        let (result, device) = alloc(&mut node, &open, client, CLASS_DEVICE, &block);
+        assert_eq!(result, 0);
+        let (result, subdevice) = alloc(&mut node, &lazy, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(result, 0);
+        assert_eq!(alloc(&mut node, &lazy, subdevice, CLASS_BINARY_API, &[0; 4]).0, 0);
+    }
+    // u32::MAX, the kernel-internal mask, reaches the GPU.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(3)).unwrap();
+    node.gpu_open(3).unwrap();
+    let all = caller(0, false, u32::MAX);
+    let client = root(&mut node, &all);
+    assert_eq!(alloc(&mut node, &all, client, CLASS_DEVICE, &device_block(client)).0, 0);
+}
+
 #[test]
 fn device_node_open_attaches_and_last_close_frees_devices() {
     let mut node = Box::new(Node::new());

@@ -17,6 +17,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `HK_FLAG_*` -> `HK_TYPE_*` (`housekeeping_cpu`) | **5.18** | `rmapi_node.c` (`nv_rs_fb_bg_cpu_isolated`) |
 | `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** | `rmapi_node.c` ×4, `uvm_node.c` ×1 |
 | `cpu_is_isolated()` added | **6.4** | `rmapi_node.c` (`nv_rs_fb_bg_cpu_isolated`) |
+| `pin_user_pages` loses its `vmas` argument | **6.5** | `rmapi_node.c` ×1 (`nv_rs_pin_user_pages`, the `pin_mode=1` early pin; `NULL` vmas before 6.5) |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | **6.10** | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` string literal (`"DMA_BUF"`) | **6.13** | `dmabuf_p2p.c` |
 | `alloc_pages_bulk_array[_node]` -> `alloc_pages_bulk[_node]` | **6.14** | `rmapi_node.c`, `uvm_node.c` |
