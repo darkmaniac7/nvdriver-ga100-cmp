@@ -824,20 +824,44 @@ impl GspRouteTable {
         None
     }
 
-    /// Removes all subdevice ancestry records parented directly under `(client, device)`.
-    pub fn remove_device_subdevices(&mut self, client: u32, device: u32) {
+    /// Removes all subdevice ancestry records parented directly under `(client, device)`,
+    /// retires each child subdevice's generic object route and P2P ownership mark from `self`,
+    /// and writes the retired subdevice handles into `out_subdevs` for caller share/local cleanup.
+    /// Sibling Devices' subdevices and their generic object routes remain untouched.
+    pub fn remove_device_subdevices(
+        &mut self,
+        client: u32,
+        device: u32,
+        out_subdevs: &mut [u32],
+    ) -> usize {
         if client == 0 || device == 0 {
-            return;
+            return 0;
         }
+        let mut n = 0usize;
         let mut i = 0usize;
         while i < self.subdevices_hwm {
             let s = self.subdevices[i];
             if s.0 == client && s.2 == device {
+                let sub = s.1;
                 self.subdevices[i] = (0, 0, 0, 0);
+                if n < out_subdevs.len() {
+                    out_subdevs[n] = sub;
+                    n += 1;
+                }
+                let mut o = 0usize;
+                while o < self.objects_hwm {
+                    if self.objects[o].0 == client && self.objects[o].1 == sub {
+                        self.objects[o] = (0, 0, 0, 0);
+                    }
+                    o += 1;
+                }
+                self.clear_p2p_owner(client, sub);
             }
             i += 1;
         }
         self.trim_subdevices_hwm();
+        self.trim_objects_hwm();
+        n
     }
 
     #[inline]

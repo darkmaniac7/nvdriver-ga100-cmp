@@ -1923,6 +1923,9 @@ static mut GSP_CLEANUP_VRAM_PINS: [(u32, u64); nv_rs_core::rmapi::gsp_route::MAX
 #[cfg(not(nv_rs_edu_guest))]
 static mut GSP_CLEANUP_VRAM_PIN_OBJS: [u32; nv_rs_core::rmapi::gsp_route::MAX_GSP_MEMORIES] =
     [0; nv_rs_core::rmapi::gsp_route::MAX_GSP_MEMORIES];
+#[cfg(not(nv_rs_edu_guest))]
+static mut GSP_CLEANUP_SUBDEVS: [u32; nv_rs_core::rmapi::gsp_route::MAX_GSP_SUBDEVICES] =
+    [0; nv_rs_core::rmapi::gsp_route::MAX_GSP_SUBDEVICES];
 
 // ============================================================================
 // POSIX FD VMM IPC (0x3d05..0x3d0c) and GA100 Static BAR1 Peer DMA (0x57/0x58)
@@ -16374,7 +16377,19 @@ unsafe fn gsp_exec_free(
             |obj| node.server.forget_object_shares(h_root, obj),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_DUP_SYSMEM),
         );
-        routes.remove_device_subdevices(h_root, h_obj);
+        let sub_buf = &mut *ptr::addr_of_mut!(GSP_CLEANUP_SUBDEVS);
+        let dev_subdevs = routes.remove_device_subdevices(h_root, h_obj, sub_buf);
+        let mut s_idx = 0usize;
+        while s_idx < dev_subdevs {
+            let sub = sub_buf[s_idx];
+            node.server.forget_object_shares(h_root, sub);
+            gsp_peer_dma_purge_object(h_root, sub, gsp_ok);
+            cpu_rm_fast_ctrl_remove_object(h_root, sub, gsp_ok);
+            if node.server.object(h_root, sub).is_some() {
+                gsp_rollback_local(node, &call.caller, h_root, h_obj, sub);
+            }
+            s_idx += 1;
+        }
         (pins, dups)
     } else if obj_class == gsp_route::CLASS_SUBDEVICE {
         let pins = routes.remove_device_vram_pins(
@@ -29300,6 +29315,11 @@ mod ga100_p2p_ipc_tests {
             assert!(routes.track_object(f.client_b, sub_unknown, GPU1, gsp_route::CLASS_SUBDEVICE));
             assert!(f.node.classes.find(f.client_b, sub_a).is_none());
             assert!(f.node.classes.find(f.client_b, sub_b).is_none());
+            // Grant RM_SHARE on both subdevices to verify Device free forgets sub_a's grant
+            // while preserving sibling sub_b's grant.
+            let sub_pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+            assert_eq!(f.node.server.share_resource(f.client_b, sub_a, &sub_pol), status::OK);
+            assert_eq!(f.node.server.share_resource(f.client_b, sub_b, &sub_pol), status::OK);
 
             // Export VRAM from GPU0 and import under sub_a, sub_b, and sub_unknown.
             let h_src = 0x5c00_f501u32;
@@ -29379,14 +29399,50 @@ mod ga100_p2p_ipc_tests {
             }
             assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_pin_a, f.client_a));
             assert!(f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_pin_b, f.client_a));
+            // Retired child sub_a's generic object route and RM_SHARE grant must be gone, so
+            // parent validation and 0x3d06 import under sub_a are rejected, while live sibling
+            // sub_b's object route, share grant, and 0x3d06 parent validation still succeed!
+            assert!(routes.lookup_object(f.client_b, sub_a).is_none());
+            assert!(!gsp_is_device_or_subdevice_parent(&*f.node, routes, f.client_b, sub_a));
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, sub_a, f.client_a));
+            let mut p36_dead = [0u8; 20];
+            gsp_wr_u32(&mut p36_dead, 0, 85);
+            gsp_wr_u32(&mut p36_dead, 4, 1);
+            gsp_wr_u32(&mut p36_dead, 12, sub_a);
+            gsp_wr_u32(&mut p36_dead, 16, 0x5c00_f599);
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d06, &mut p36_dead),
+                Some(status::INVALID_OBJECT_PARENT.0)
+            );
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 3);
 
-            // 2. Freeing sibling dev1_b_sib drops sub_b's handles cleanly while sub_unknown stays.
+            assert_eq!(routes.lookup_object(f.client_b, sub_b), Some((GPU1, gsp_route::CLASS_SUBDEVICE)));
+            assert!(gsp_is_device_or_subdevice_parent(&*f.node, routes, f.client_b, sub_b));
+            assert!(f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, sub_b, f.client_a));
+            let h_pin_b_after = 0x5c00_f514u32;
+            let mut p36_live = [0u8; 20];
+            gsp_wr_u32(&mut p36_live, 0, 85);
+            gsp_wr_u32(&mut p36_live, 4, 1);
+            gsp_wr_u32(&mut p36_live, 12, sub_b);
+            gsp_wr_u32(&mut p36_live, 16, h_pin_b_after);
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d06, &mut p36_live),
+                Some(status::OK.0)
+            );
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 4);
+
+            // 2. Freeing sibling dev1_b_sib drops sub_b's handles (including h_pin_b_after) AND
+            //    retires sub_b's generic object route and share grant while sub_unknown stays.
             super::tests::RELEASED.lock().unwrap().clear();
             gsp_wr_u32(&mut top29, 8, dev1_b_sib);
             assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
             assert!(routes.lookup_memory(f.client_b, h_pin_b).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_pin_b_after).is_none());
             assert!(routes.lookup_memory(f.client_b, h_sys_b).is_none());
             assert!(routes.lookup_subdevice_device(f.client_b, sub_b).is_none());
+            assert!(routes.lookup_object(f.client_b, sub_b).is_none());
+            assert!(!gsp_is_device_or_subdevice_parent(&*f.node, routes, f.client_b, sub_b));
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, sub_b, f.client_a));
             assert!(routes.lookup_memory(f.client_b, h_pin_u).is_some());
             assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 2);
             assert_eq!(
