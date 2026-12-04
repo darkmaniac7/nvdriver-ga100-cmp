@@ -59,8 +59,8 @@ extern "C" {
     fn nv_rs_uvm_pt_vidmem_mode() -> u32;
     fn nv_rs_uvm_pt_4k_sysmem() -> u32;
     fn nv_rs_uvm_bar1_store_probe() -> u32;
-    fn nv_rs_uvm_pt_bar1_probe_uc(phys: u64);
-    fn nv_rs_uvm_pt_bar1_probe_wc(io: *mut c_void, gpu_id: u32);
+    fn nv_rs_uvm_pt_bar1_probe_uc(phys: u64) -> i32;
+    fn nv_rs_uvm_pt_bar1_probe_wc(io: *mut c_void, gpu_id: u32) -> i32;
     fn nv_rs_uvm_hypervisor_present() -> bool;
     fn nv_rs_uvm_pt_probe_light(io: *mut c_void, best_ns: *mut u64) -> i32;
     fn nv_rs_uvm_pt_auto_log(gpu_id: u32, mode: u32, reasons: u32, best_ns: u64, stores: u32);
@@ -3140,13 +3140,22 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
         }
         return fail(4);
     };
-    if probe {
-        nv_rs_uvm_pt_bar1_probe_uc(io_phys);
+    if probe && nv_rs_uvm_pt_bar1_probe_uc(io_phys) < 0 {
+        rmapi_node::pt_pool_fb_free(gpu_id, fb_base);
+        if auto {
+            let reported = decided.is_some();
+            pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
+        } else {
+            pt_pool_note_failed(&mut pools[slot], gpu_id, session);
+        }
+        return fail(7);
     }
     let io = nv_rs_uvm_pt_ioremap(io_phys, pt_pool::PT_POOL_BYTES);
-    if probe {
-        nv_rs_uvm_pt_bar1_probe_wc(io, gpu_id);
-    }
+    let wc_bus_lost = if probe {
+        nv_rs_uvm_pt_bar1_probe_wc(io, gpu_id) < 0
+    } else {
+        false
+    };
     if io.is_null() {
         rmapi_node::pt_pool_fb_free(gpu_id, fb_base);
         if auto {
@@ -3154,6 +3163,17 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
             pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
         }
         return fail(5);
+    }
+    if wc_bus_lost {
+        nv_rs_uvm_pt_iounmap(io);
+        rmapi_node::pt_pool_fb_free(gpu_id, fb_base);
+        if auto {
+            let reported = decided.is_some();
+            pt_pool_auto_unprobed(gpu_id, hypervisor, rule, session, &mut pools[slot], reported);
+        } else {
+            pt_pool_note_failed(&mut pools[slot], gpu_id, session);
+        }
+        return fail(7);
     }
     let mut mode = mode;
     let mut auto_bits = 0u64;
@@ -3367,6 +3387,19 @@ fn pt_pool_note_auto_off(p: &mut VidPtPool, gpu_id: u32, session: u64) {
     p.full_noted = false;
     p.mode = PtVidmemMode::Off;
     p.auto_off = true;
+}
+
+/// Slot `p` remembers a terminal pool-init failure (such as diagnostic probe bus loss in fixed
+/// mode) so subsequent trees in `session` fall back to sysmem with zero further BAR1 MMIO.
+fn pt_pool_note_failed(p: &mut VidPtPool, gpu_id: u32, session: u64) {
+    p.gpu_id = gpu_id;
+    p.session = session;
+    p.fb_base = 0;
+    p.io = ptr::null_mut();
+    p.pages.reset();
+    p.full_noted = false;
+    p.mode = PtVidmemMode::Off;
+    p.auto_off = false;
 }
 
 /// Most pool pages in use at once in any pool since load: the `uvm_pt_pool_hwm` status
@@ -6820,6 +6853,9 @@ mod tests {
         carve_scrubber: (bool, Option<Family>, CarveScrubber),
         /// BAR1 aperture size the fake GPU reports.
         bar1_size: u64,
+        /// Return values of `nv_rs_uvm_pt_bar1_probe_uc` and `_wc` (0 = ok, < 0 = bus loss).
+        probe_uc_rc: i32,
+        probe_wc_rc: i32,
         calls: std::vec::Vec<EnvCall>,
     }
 
@@ -6846,6 +6882,8 @@ mod tests {
         mmu_v3: false,
         carve_scrubber: ENV_CARVE_SCRUBBER,
         bar1_size: ENV_BAR1_SIZE,
+        probe_uc_rc: 0,
+        probe_wc_rc: 0,
         calls: std::vec::Vec::new(),
     });
 
@@ -7003,12 +7041,16 @@ mod tests {
         e.on && e.carve
     }
 
-    pub(crate) fn test_probe_uc(phys: u64) {
-        env().calls.push(EnvCall::ProbeUc(phys));
+    pub(crate) fn test_probe_uc(phys: u64) -> i32 {
+        let mut e = env();
+        e.calls.push(EnvCall::ProbeUc(phys));
+        e.probe_uc_rc
     }
 
-    pub(crate) fn test_probe_wc(io: *mut c_void, _gpu_id: u32) {
-        env().calls.push(EnvCall::ProbeWc(!io.is_null()));
+    pub(crate) fn test_probe_wc(io: *mut c_void, _gpu_id: u32) -> i32 {
+        let mut e = env();
+        e.calls.push(EnvCall::ProbeWc(!io.is_null()));
+        e.probe_wc_rc
     }
 
     static TEST_GPU_BAR1_OVERRIDE: std::sync::Mutex<Option<(u32, u64, u64)>> =
@@ -7122,6 +7164,8 @@ mod tests {
             e.pt_4k_sysmem = 0;
             e.mmu_v3 = false;
             e.carve_scrubber = ENV_CARVE_SCRUBBER;
+            e.probe_uc_rc = 0;
+            e.probe_wc_rc = 0;
             e.bar1_size = ENV_BAR1_SIZE;
             e.calls.clear();
             drop(e);
@@ -7216,6 +7260,8 @@ mod tests {
             e.pt_4k_sysmem = 0;
             e.mmu_v3 = false;
             e.carve_scrubber = ENV_CARVE_SCRUBBER;
+            e.probe_uc_rc = 0;
+            e.probe_wc_rc = 0;
             e.bar1_size = ENV_BAR1_SIZE;
             e.calls.clear();
             drop(e);
@@ -9724,6 +9770,71 @@ u32 nv_rs_rmapi_os_alloc_pages(")
         let c = z.io.snapshot();
         assert_eq!((c.stores, c.zeroed, c.readbacks, c.drains, c.ns, z.io.invalidates.get()), (0, 0, 0, 0, 0, 0));
         v.clear_and_free();
+    }
+
+    #[test]
+    fn pool_creation_aborts_on_diagnostic_probe_bus_loss_without_further_bar1() {
+        // 1. UC bus loss under uvm_pt_vidmem=4 + bar1_store_probe=1: skips ioremap, WC probe,
+        //    and mode-4 probe, frees FB, and remembers auto-off for the rest of the session.
+        {
+            let _g = RealPtGuard::start();
+            let env_guard = FakeGpuEnv::start(4, 1);
+            env().probe_uc_rc = -5;
+            rmapi_node::test_trace::clear_diags();
+            let got = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got, (0, PtVidmemMode::Off));
+            let calls = env_guard.calls();
+            assert!(matches!(calls.first(), Some(EnvCall::ProbeUc(_))));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::Ioremap(_))));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::ProbeWc(_))));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::ProbeRounds(_))));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::ProbeLight)));
+            // Second ensure in the same session remembers auto-off and issues zero BAR1 calls.
+            env().calls.clear();
+            let got2 = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got2, (0, PtVidmemMode::Off));
+            assert!(env_guard.calls().is_empty());
+        }
+        // 2. WC bus loss under uvm_pt_vidmem=4 + bar1_store_probe=1: unmaps io immediately,
+        //    skips mode-4 probe, frees FB, and remembers auto-off for the rest of the session.
+        {
+            let _g = RealPtGuard::start();
+            let env_guard = FakeGpuEnv::start(4, 1);
+            env().probe_wc_rc = -5;
+            rmapi_node::test_trace::clear_diags();
+            let got = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got, (0, PtVidmemMode::Off));
+            let calls = env_guard.calls();
+            assert!(matches!(calls.get(0), Some(EnvCall::ProbeUc(_))));
+            assert!(matches!(calls.get(1), Some(EnvCall::Ioremap(_))));
+            assert!(matches!(calls.get(2), Some(EnvCall::ProbeWc(true))));
+            assert!(matches!(calls.get(3), Some(EnvCall::Iounmap)));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::ProbeRounds(_))));
+            assert!(!calls.iter().any(|c| matches!(c, EnvCall::ProbeLight)));
+            env().calls.clear();
+            let got2 = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got2, (0, PtVidmemMode::Off));
+            assert!(env_guard.calls().is_empty());
+        }
+        // 3. Fixed mode (uvm_pt_vidmem=1) + bar1_store_probe=1 WC bus loss: unmaps io, remembers
+        //    terminal failure for the session, and makes zero further BAR1 calls on retry.
+        {
+            let _g = RealPtGuard::start();
+            let env_guard = FakeGpuEnv::start(1, 1);
+            env().probe_wc_rc = -5;
+            rmapi_node::test_trace::clear_diags();
+            let got = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got, (0, PtVidmemMode::Off));
+            let calls = env_guard.calls();
+            assert!(matches!(calls.get(0), Some(EnvCall::ProbeUc(_))));
+            assert!(matches!(calls.get(1), Some(EnvCall::Ioremap(_))));
+            assert!(matches!(calls.get(2), Some(EnvCall::ProbeWc(true))));
+            assert!(matches!(calls.get(3), Some(EnvCall::Iounmap)));
+            env().calls.clear();
+            let got2 = unsafe { pt_pool_ensure(ENV_GPU) };
+            assert_eq!(got2, (0, PtVidmemMode::Off));
+            assert!(env_guard.calls().is_empty());
+        }
     }
 
     #[test]

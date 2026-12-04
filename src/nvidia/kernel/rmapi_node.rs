@@ -23123,9 +23123,9 @@ mod two_session_gr_tests {
     #[no_mangle]
     extern "C" fn nv_rs_uvm_bar1_store_probe() -> u32 { crate::uvm_node::test_bar1_store_probe() }
     #[no_mangle]
-    extern "C" fn nv_rs_uvm_pt_bar1_probe_uc(phys: u64) { crate::uvm_node::test_probe_uc(phys) }
+    extern "C" fn nv_rs_uvm_pt_bar1_probe_uc(phys: u64) -> i32 { crate::uvm_node::test_probe_uc(phys) }
     #[no_mangle]
-    extern "C" fn nv_rs_uvm_pt_bar1_probe_wc(io: *mut c_void, gpu_id: u32) { crate::uvm_node::test_probe_wc(io, gpu_id) }
+    extern "C" fn nv_rs_uvm_pt_bar1_probe_wc(io: *mut c_void, gpu_id: u32) -> i32 { crate::uvm_node::test_probe_wc(io, gpu_id) }
     #[no_mangle]
     extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, off: u32, val: u64) { crate::uvm_node::test_write64(cpu, off, val) }
     #[no_mangle]

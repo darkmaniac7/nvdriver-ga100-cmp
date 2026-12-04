@@ -1,7 +1,8 @@
-/* Host tests of kernel-open/nvidia/uvm_pt_probe.h (BAR1 probe mode 4 bus-loss abort).
- * Verifies that observing bus loss (0xffffffff in either 32-bit half or ~0ULL) on any burst
- * drain, canary readback, or re-zero readback aborts immediately with ZERO post-loss MMIO
- * writes or reads (including zero cleanup memset_io writes). */
+/* Host tests of kernel-open/nvidia/uvm_pt_probe.h (BAR1 probe mode 4 AND optional
+ * bar1_store_probe=1 diagnostic bus-loss abort). Verifies that observing bus loss
+ * (0xffffffff in either 32-bit half or ~0ULL) on any burst drain, canary readback,
+ * diagnostic readback, or re-zero readback aborts immediately with ZERO post-loss MMIO
+ * writes, reads, or memsets (including zero cleanup memset_io writes). */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,9 +17,12 @@ typedef uint64_t u64;
 
 #define NV_RS_UVM_PT_PAGE 4096U
 #define NV_RS_PT_PROBE_STORES 4096U
-#define MOCK_BAR1_BYTES (8U * NV_RS_UVM_PT_PAGE)
+#define NV_RS_PT_PROBE_SPAN (256U * 1024U)
+#define MOCK_BAR1_BYTES NV_RS_PT_PROBE_SPAN
 
 static u8 mock_bar1[MOCK_BAR1_BYTES];
+static u64 mock_vals512[512];
+static u64 mock_sink;
 static u64 mock_clock_ns;
 static u32 mock_writeq_calls;
 static u32 mock_readq_calls;
@@ -37,6 +41,8 @@ static u64 mock_fault_val;
 static void mock_reset(void)
 {
     memset(mock_bar1, 0xaa, sizeof(mock_bar1));
+    memset(mock_vals512, 0, sizeof(mock_vals512));
+    mock_sink = 0;
     mock_clock_ns = 1000;
     mock_writeq_calls = 0;
     mock_readq_calls = 0;
@@ -82,13 +88,36 @@ static inline void nv_rs_pt_probe_mb(void)
     mock_mb_calls++;
 }
 
-static inline void nv_rs_pt_probe_memset_zero(void *io, size_t bytes)
+static inline void nv_rs_pt_probe_memset_byte(void *io, u8 byte, size_t bytes)
 {
     assert(io == mock_bar1 && bytes <= MOCK_BAR1_BYTES);
     if (mock_bus_lost_observed)
         mock_post_loss_memsets++;
     mock_memset_calls++;
-    memset(io, 0, bytes);
+    memset(io, byte, bytes);
+}
+
+static inline void nv_rs_pt_probe_memset_zero(void *io, size_t bytes)
+{
+    nv_rs_pt_probe_memset_byte(io, 0, bytes);
+}
+
+static inline void nv_rs_pt_probe_write_batch512(void *io, const u64 *vals)
+{
+    u32 i;
+
+    for (i = 0; i < 512U; i++)
+        nv_rs_pt_probe_writeq(io, (size_t)i * 8U, vals[i]);
+}
+
+static inline void nv_rs_pt_probe_wb_store(u64 *sink, u64 val)
+{
+    *sink = val;
+}
+
+static inline u64 nv_rs_pt_probe_wb_load(const u64 *src)
+{
+    return *src;
 }
 
 static inline u64 nv_rs_pt_probe_now_ns(void)
@@ -127,7 +156,7 @@ static void test_healthy_and_invalid(void)
     assert(mock_writeq_calls == 5U * NV_RS_PT_PROBE_STORES + 16U);
     assert(mock_readq_calls == 5U + 16U + 16U);
     assert(mock_memset_calls == 1U);
-    for (i = 0; i < MOCK_BAR1_BYTES; i++)
+    for (i = 0; i < 8U * NV_RS_UVM_PT_PAGE; i++)
         assert(mock_bar1[i] == 0);
     cases += 10;
 }
@@ -179,8 +208,7 @@ static void test_bus_loss_aborts_immediately(void)
         cases += 6;
     }
 
-    /* 3. Bus loss on canary first qword of page 3 (read #5 + 6 + 1 = #12):
-     *    must NOT read page 3's last qword, pages 4..7, or run memset_io cleanup! */
+    /* 3. Bus loss on canary first qword of page 3: zero further reads, zero memset cleanup. */
     {
         u64 rounds_ns[5] = { 0 };
 
@@ -197,8 +225,7 @@ static void test_bus_loss_aborts_immediately(void)
         cases += 5;
     }
 
-    /* 4. Bus loss on canary last qword of page 5 (read #5 + 10 + 2 = #17):
-     *    must NOT read pages 6..7 or run memset_io cleanup! */
+    /* 4. Bus loss on canary last qword of page 5: zero further reads, zero memset cleanup. */
     {
         u64 rounds_ns[5] = { 0 };
 
@@ -215,8 +242,7 @@ static void test_bus_loss_aborts_immediately(void)
         cases += 5;
     }
 
-    /* 5. Bus loss during re-zero readback (page 2 first qword = read #5 + 16 + 5 = #26):
-     *    must abort immediately with zero further reads! */
+    /* 5. Bus loss during re-zero readback: zero further reads. */
     {
         u64 rounds_ns[5] = { 0 };
 
@@ -249,6 +275,60 @@ static void test_bus_loss_aborts_immediately(void)
     }
 }
 
+static void test_diag_uc_and_wc_bus_loss(void)
+{
+    u64 stores_ns = 0, reads_ns = 0;
+    struct nv_rs_pt_diag_wc_res res;
+    u32 read_idx;
+
+    /* Healthy UC diagnostic probe completes burst + 16 reads. */
+    mock_reset();
+    assert(nv_rs_pt_probe_diag_uc(mock_bar1, &stores_ns, &reads_ns));
+    assert(stores_ns == 500 && reads_ns == 500);
+    assert(mock_writeq_calls == NV_RS_PT_PROBE_STORES && mock_readq_calls == 17U);
+
+    /* UC diagnostic bus loss at EVERY read (1 = burst drain, 2..17 = UC read loop):
+     * aborts immediately with ZERO post-loss MMIO writes or reads. */
+    for (read_idx = 1; read_idx <= 17U; read_idx++) {
+        mock_reset();
+        mock_fault_on_read = read_idx;
+        mock_fault_val = (read_idx & 1U) ? ~0ULL : 0xffffffff00000000ULL;
+        assert(!nv_rs_pt_probe_diag_uc(mock_bar1, &stores_ns, &reads_ns));
+        assert(mock_bus_lost_observed);
+        assert(mock_readq_calls == read_idx);
+        assert(mock_post_loss_writes == 0U && mock_post_loss_reads == 0U &&
+               mock_post_loss_memsets == 0U);
+        cases += 2;
+    }
+
+    /* Healthy WC diagnostic probe completes all 13 read checkpoints and zeroes 256 KiB. */
+    mock_reset();
+    memset(&res, 0, sizeof(res));
+    assert(nv_rs_pt_probe_diag_wc(mock_bar1, NV_RS_PT_PROBE_SPAN, mock_vals512, &mock_sink, &res));
+    assert(mock_readq_calls == 13U && mock_memset_calls == 2U && res.check == 0);
+
+    /* WC diagnostic bus loss at EVERY SINGLE ONE of its 13 read checkpoints:
+     * 1..6 = 6 WC bursts, 7 = 4K 0x5a memset drain, 8 = stride burst drain,
+     * 9 = batch512 drain, 10 = wbstore drain, 11 = wbload drain,
+     * 12 = re-zero first qword, 13 = re-zero last qword.
+     * Must abort immediately with ZERO post-loss writes, reads, or memsets! */
+    for (read_idx = 1; read_idx <= 13U; read_idx++) {
+        mock_reset();
+        memset(&res, 0, sizeof(res));
+        mock_fault_on_read = read_idx;
+        mock_fault_val = (read_idx % 3U == 0U) ? 0x00000000ffffffffULL : ~0ULL;
+        assert(!nv_rs_pt_probe_diag_wc(mock_bar1, NV_RS_PT_PROBE_SPAN, mock_vals512, &mock_sink,
+                                       &res));
+        assert(mock_bus_lost_observed);
+        assert(mock_readq_calls == read_idx);
+        assert(mock_post_loss_writes == 0U && mock_post_loss_reads == 0U &&
+               mock_post_loss_memsets == 0U);
+        if (read_idx < 12U)
+            assert(mock_memset_calls <= (read_idx >= 7U ? 1U : 0U));
+        cases += 3;
+    }
+}
+
 static void test_uvm_node_wiring(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -267,16 +347,22 @@ static void test_uvm_node_wiring(const char *path)
 
     assert(strstr(buf, "#include \"uvm_pt_probe.h\"") != NULL);
     fn = strstr(buf, "int nv_rs_uvm_pt_probe_rounds(");
-    assert(fn != NULL);
-    assert(strstr(fn, "nv_rs_pt_probe_run_rounds(") != NULL);
+    assert(fn != NULL && strstr(fn, "nv_rs_pt_probe_run_rounds(") != NULL);
+    fn = strstr(buf, "int nv_rs_uvm_pt_bar1_probe_uc(");
+    assert(fn != NULL && strstr(fn, "nv_rs_pt_probe_diag_uc(") != NULL &&
+           strstr(fn, "return -EIO;") != NULL);
+    fn = strstr(buf, "int nv_rs_uvm_pt_bar1_probe_wc(");
+    assert(fn != NULL && strstr(fn, "nv_rs_pt_probe_diag_wc(") != NULL &&
+           strstr(fn, "rc = -EIO;") != NULL);
     free(buf);
-    cases += 3;
+    cases += 7;
 }
 
 int main(int argc, char **argv)
 {
     test_healthy_and_invalid();
     test_bus_loss_aborts_immediately();
+    test_diag_uc_and_wc_bus_loss();
     test_uvm_node_wiring(argc > 1 ? argv[1] : "kernel-open/nvidia/uvm_node.c");
     printf("uvm-pt-probe: PASS %u cases\n", cases);
     return 0;

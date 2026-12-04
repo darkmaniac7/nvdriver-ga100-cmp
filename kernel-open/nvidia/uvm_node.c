@@ -99,8 +99,8 @@ void nv_rs_uvm_pt_pool_shutdown_unlocked(u32 gpu_id);
 void nv_rs_uvm_lock_under_rmapi(void);
 void nv_rs_uvm_unlock_under_rmapi(void);
 u32 nv_rs_uvm_bar1_store_probe(void);
-void nv_rs_uvm_pt_bar1_probe_uc(u64 phys);
-void nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id);
+int nv_rs_uvm_pt_bar1_probe_uc(u64 phys);
+int nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id);
 void nv_rs_gsp_diag(u32 tag, u64 a, u64 b, u64 c, u64 d);
 bool nv_rs_fb_carve_top_down(void);
 bool nv_rs_uvm_hypervisor_present(void);
@@ -433,9 +433,29 @@ static inline void nv_rs_pt_probe_mb(void)
     mb();
 }
 
+static inline void nv_rs_pt_probe_memset_byte(void *io, u8 byte, size_t bytes)
+{
+    memset_io((void __iomem *)io, byte, bytes);
+}
+
 static inline void nv_rs_pt_probe_memset_zero(void *io, size_t bytes)
 {
     memset_io((void __iomem *)io, 0, bytes);
+}
+
+static inline void nv_rs_pt_probe_write_batch512(void *io, const u64 *vals)
+{
+    nv_rs_uvm_pt_io_write64_batch(io, 0, vals, 512U);
+}
+
+static inline void nv_rs_pt_probe_wb_store(u64 *sink, u64 val)
+{
+    WRITE_ONCE(*sink, val);
+}
+
+static inline u64 nv_rs_pt_probe_wb_load(const u64 *src)
+{
+    return READ_ONCE(*src);
 }
 
 static inline u64 nv_rs_pt_probe_now_ns(void)
@@ -445,91 +465,63 @@ static inline u64 nv_rs_pt_probe_now_ns(void)
 
 #include "uvm_pt_probe.h"
 
-/* stores x writeq of consecutive values, `stride` bytes apart, then mb() and a readq: ns. */
-static u64 nv_rs_pt_probe_burst(void __iomem *io, u32 stores, u32 stride, u64 val)
-{
-    u64 ns = 0;
-
-    (void)nv_rs_pt_probe_burst_checked((void __force *)io, stores, stride, val, &ns);
-    return ns;
-}
-
-/* The uncached half, on BAR1 address phys of the fresh chunk (no mapping of it exists yet). */
-void nv_rs_uvm_pt_bar1_probe_uc(u64 phys)
+/* The uncached half, on BAR1 address phys of the fresh chunk (no mapping of it exists yet).
+ * Returns 0 normally (including when ioremap_uc failed without bus loss), or -EIO on PCIe
+ * bus loss so callers abort all further BAR1 mappings and MMIO. */
+int nv_rs_uvm_pt_bar1_probe_uc(u64 phys)
 {
     void __iomem *uc;
-    u64 t0;
-    u32 i;
+    bool ok;
 
     memset(nv_rs_pt_probe, 0, sizeof(nv_rs_pt_probe));
     uc = phys ? ioremap_uc((resource_size_t)phys, NV_RS_PT_PROBE_UC_BYTES) : NULL;
     if (!uc) {
         nv_rs_pt_probe[NV_RS_PT_PROBE_STATUS] = 1;
-        return;
+        return 0;
     }
-    nv_rs_pt_probe[NV_RS_PT_PROBE_UC_STORES] =
-        nv_rs_pt_probe_burst(uc, NV_RS_PT_PROBE_STORES, 8U, 0x5ac0000000000000ULL);
-    t0 = ktime_get_ns();
-    for (i = 0; i < 16U; i++)
-        (void)readq((u8 __iomem *)uc + i * 8U);
-    nv_rs_pt_probe[NV_RS_PT_PROBE_UC_READS] = ktime_get_ns() - t0;
+    ok = nv_rs_pt_probe_diag_uc((void __force *)uc, &nv_rs_pt_probe[NV_RS_PT_PROBE_UC_STORES],
+                                &nv_rs_pt_probe[NV_RS_PT_PROBE_UC_READS]);
     iounmap(uc);
+    if (!ok) {
+        nv_rs_pt_probe[NV_RS_PT_PROBE_STATUS] = 2 | 16;
+        pr_warn("nvidia_rs: BAR1 store probe UC aborted on bus loss (status=0x%llx)\n",
+                (unsigned long long)nv_rs_pt_probe[NV_RS_PT_PROBE_STATUS]);
+        return -EIO;
+    }
     nv_rs_pt_probe[NV_RS_PT_PROBE_STATUS] = 2;
+    return 0;
 }
 
 /* The write-combined half, through the pool's mapping io_ptr (NULL: the mapping failed, only
- * the uncached half is reported), then the re-zero and the report. */
-void nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id)
+ * the uncached half is reported), then the re-zero and the report. Returns 0 normally, or -EIO
+ * if any burst drain or readback observed bus loss (stopping all further BAR1 MMIO). */
+int nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id)
 {
-    static const u32 bursts[6] = { 8U, 32U, 64U, 128U, 512U, NV_RS_PT_PROBE_STORES };
-    void __iomem *io = (void __iomem *)io_ptr;
     u64 *r = nv_rs_pt_probe;
     u64 g = (u64)gpu_id << 32;
-    u64 t0;
-    u32 k;
+    int rc = 0;
 
-    if (io) {
+    if (io_ptr) {
+        struct nv_rs_pt_diag_wc_res res = { { 0 } };
+        bool ok = nv_rs_pt_probe_diag_wc(io_ptr, NV_RS_PT_PROBE_SPAN, nv_rs_pt_probe_vals,
+                                         &nv_rs_pt_probe_sink, &res);
+        u32 k;
+
         for (k = 0; k < 6U; k++)
-            r[NV_RS_PT_PROBE_WC_BURST + k] =
-                nv_rs_pt_probe_burst(io, bursts[k], 8U, 0xa5c0000000000000ULL);
-        t0 = ktime_get_ns();
-        memset_io(io, 0x5a, NV_RS_UVM_PT_PAGE);
-        mb();
-        (void)readq(io);
-        r[NV_RS_PT_PROBE_WC_MEMSET] = ktime_get_ns() - t0;
-        r[NV_RS_PT_PROBE_WC_STRIDE] =
-            nv_rs_pt_probe_burst(io, NV_RS_PT_PROBE_STORES, 64U, 0x3cc0000000000000ULL);
-        /* Why a store per call cost one posted-write latency: the fix's batch loop, then a
-         * write-back store after each writeq, then a write-back load before each one. All in the
-         * first 4 KiB, which the re-zero below clears. */
-        for (k = 0; k < 512U; k++)
-            nv_rs_pt_probe_vals[k] = 0x96c0000000000000ULL | k;
-        t0 = ktime_get_ns();
-        nv_rs_uvm_pt_io_write64_batch(io_ptr, 0, nv_rs_pt_probe_vals, 512U);
-        mb();
-        (void)readq(io);
-        r[NV_RS_PT_PROBE_RUN_BATCH] = ktime_get_ns() - t0;
-        t0 = ktime_get_ns();
-        for (k = 0; k < 512U; k++) {
-            writeq(0x97c0000000000000ULL | k, (u64 __iomem *)io + k);
-            WRITE_ONCE(nv_rs_pt_probe_sink, k);
+            r[NV_RS_PT_PROBE_WC_BURST + k] = res.wc_burst[k];
+        r[NV_RS_PT_PROBE_WC_MEMSET] = res.wc_memset;
+        r[NV_RS_PT_PROBE_WC_STRIDE] = res.wc_stride;
+        r[NV_RS_PT_PROBE_RUN_BATCH] = res.run_batch;
+        r[NV_RS_PT_PROBE_RUN_WBSTORE] = res.run_wbstore;
+        r[NV_RS_PT_PROBE_RUN_WBLOAD] = res.run_wbload;
+        r[NV_RS_PT_PROBE_REZERO] = res.rezero;
+        r[NV_RS_PT_PROBE_CHECK] = res.check;
+        if (ok) {
+            r[NV_RS_PT_PROBE_STATUS] |= 8;
+        } else {
+            r[NV_RS_PT_PROBE_STATUS] |= 16;
+            rc = -EIO;
         }
-        mb();
-        (void)readq(io);
-        r[NV_RS_PT_PROBE_RUN_WBSTORE] = ktime_get_ns() - t0;
-        t0 = ktime_get_ns();
-        for (k = 0; k < 512U; k++)
-            writeq(READ_ONCE(nv_rs_pt_probe_vals[k]), (u64 __iomem *)io + k);
-        mb();
-        (void)readq(io);
-        r[NV_RS_PT_PROBE_RUN_WBLOAD] = ktime_get_ns() - t0;
-        t0 = ktime_get_ns();
-        memset_io(io, 0, NV_RS_PT_PROBE_SPAN);
-        mb();
-        r[NV_RS_PT_PROBE_CHECK] =
-            readq(io) | readq((u8 __iomem *)io + NV_RS_PT_PROBE_SPAN - 8U);
-        r[NV_RS_PT_PROBE_REZERO] = ktime_get_ns() - t0;
-        r[NV_RS_PT_PROBE_STATUS] |= 8;
     } else {
         r[NV_RS_PT_PROBE_STATUS] |= 4;
     }
@@ -545,11 +537,12 @@ void nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id)
                    r[NV_RS_PT_PROBE_REZERO]);
     nv_rs_gsp_diag(0x00a7, g | 5, r[NV_RS_PT_PROBE_RUN_BATCH], r[NV_RS_PT_PROBE_RUN_WBSTORE],
                    r[NV_RS_PT_PROBE_RUN_WBLOAD]);
-    pr_info("nvidia_rs: BAR1 store probe gpu=0x%08x status=0x%llx: UC 4096 writeq %llu ns, "
+    pr_info("nvidia_rs: BAR1 store probe gpu=0x%08x status=0x%llx%s: UC 4096 writeq %llu ns, "
             "16 readq %llu ns; WC writeq x8/x32/x64/x128/x512/x4096 %llu/%llu/%llu/%llu/%llu/%llu ns, "
             "memset_io 4K %llu ns, 4096 writeq 64 B apart %llu ns, re-zero 256K %llu ns "
             "(check 0x%llx)\n",
             gpu_id, (unsigned long long)r[NV_RS_PT_PROBE_STATUS],
+            rc < 0 ? " (BUS LOSS)" : "",
             (unsigned long long)r[NV_RS_PT_PROBE_UC_STORES],
             (unsigned long long)r[NV_RS_PT_PROBE_UC_READS],
             (unsigned long long)r[NV_RS_PT_PROBE_WC_BURST],
@@ -567,6 +560,7 @@ void nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id)
             gpu_id, (unsigned long long)r[NV_RS_PT_PROBE_RUN_BATCH],
             (unsigned long long)r[NV_RS_PT_PROBE_RUN_WBSTORE],
             (unsigned long long)r[NV_RS_PT_PROBE_RUN_WBLOAD]);
+    return rc;
 }
 
 /* The auto mode's probe (uvm_pt_vidmem=3; pt_pool.rs AUTO_PROBE_*), through the fresh chunk's
