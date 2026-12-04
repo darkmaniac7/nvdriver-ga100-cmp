@@ -31,5 +31,8 @@ cc -std=c11 -Wall -Wextra -Werror -I tests/prepin-mock tests/prepin-mock/test.c 
 # Which UVM ioctl results uvm_node.c logs (kernel-open/nvidia/uvm_log_rule.h).
 cc -std=c11 -Wall -Wextra -Werror tests/uvm-log-rule/test.c -o "$TASK_OUT/uvm-log-rule"
 "$TASK_OUT/uvm-log-rule"
+# BAR1 store-probe bus-loss abort (kernel-open/nvidia/uvm_pt_probe.h).
+cc -std=c11 -Wall -Wextra -Werror tests/uvm-pt-probe/test.c -o "$TASK_OUT/uvm-pt-probe"
+"$TASK_OUT/uvm-pt-probe" kernel-open/nvidia/uvm_node.c
 "$RUSTC" --edition=2021 --test --crate-name nv_pci_bridge tests/pci-mock/ffi.rs --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/c-adapter.o" -o "$TASK_OUT/rust-fixture"
 "$TASK_OUT/rust-fixture"

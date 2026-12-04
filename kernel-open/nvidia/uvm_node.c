@@ -418,17 +418,40 @@ static u64 nv_rs_pt_probe[NV_RS_PT_PROBE_COUNT];
 static u64 nv_rs_pt_probe_vals[512];
 static u64 nv_rs_pt_probe_sink;
 
+static inline void nv_rs_pt_probe_writeq(void *io, size_t off, u64 val)
+{
+    writeq(val, (u8 __iomem *)io + off);
+}
+
+static inline u64 nv_rs_pt_probe_readq(void *io, size_t off)
+{
+    return readq((u8 __iomem *)io + off);
+}
+
+static inline void nv_rs_pt_probe_mb(void)
+{
+    mb();
+}
+
+static inline void nv_rs_pt_probe_memset_zero(void *io, size_t bytes)
+{
+    memset_io((void __iomem *)io, 0, bytes);
+}
+
+static inline u64 nv_rs_pt_probe_now_ns(void)
+{
+    return ktime_get_ns();
+}
+
+#include "uvm_pt_probe.h"
+
 /* stores x writeq of consecutive values, `stride` bytes apart, then mb() and a readq: ns. */
 static u64 nv_rs_pt_probe_burst(void __iomem *io, u32 stores, u32 stride, u64 val)
 {
-    u64 t0 = ktime_get_ns();
-    u32 i;
+    u64 ns = 0;
 
-    for (i = 0; i < stores; i++)
-        writeq(val + i, (u8 __iomem *)io + (size_t)i * stride);
-    mb();
-    (void)readq(io);
-    return ktime_get_ns() - t0;
+    (void)nv_rs_pt_probe_burst_checked((void __force *)io, stores, stride, val, &ns);
+    return ns;
 }
 
 /* The uncached half, on BAR1 address phys of the fresh chunk (no mapping of it exists yet). */
@@ -554,42 +577,21 @@ void nv_rs_uvm_pt_bar1_probe_wc(void *io_ptr, u32 gpu_id)
  * (or without a mapping). */
 int nv_rs_uvm_pt_probe_light(void *io_ptr, u64 *best_ns)
 {
-    void __iomem *io = (void __iomem *)io_ptr;
+    u64 rounds_ns[3] = { U64_MAX, U64_MAX, U64_MAX };
     u64 best = U64_MAX;
-    int ok = 1;
+    int ok;
     u32 i;
 
-    if (!io || !best_ns)
+    if (!io_ptr || !best_ns)
         return 0;
+    ok = nv_rs_pt_probe_run_rounds(io_ptr, rounds_ns, 3U, 0x6ac0000000000000ULL,
+                                   0xca0a000000000000ULL);
     for (i = 0; i < 3U; i++) {
-        u64 ns = nv_rs_pt_probe_burst(io, NV_RS_PT_PROBE_STORES, 8U, 0x6ac0000000000000ULL);
-
-        if (ns < best)
-            best = ns;
+        if (rounds_ns[i] < best)
+            best = rounds_ns[i];
     }
-    *best_ns = best;
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        writeq(0xca0a000000000000ULL | ((u64)i << 8), page);
-        writeq(0xca0a0000000000ffULL | ((u64)i << 8), page + NV_RS_UVM_PT_PAGE - 8U);
-    }
-    mb();
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        if (readq(page) != (0xca0a000000000000ULL | ((u64)i << 8)) ||
-            readq(page + NV_RS_UVM_PT_PAGE - 8U) != (0xca0a0000000000ffULL | ((u64)i << 8)))
-            ok = 0;
-    }
-    memset_io(io, 0, 8U * NV_RS_UVM_PT_PAGE);
-    mb();
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        if (readq(page) | readq(page + NV_RS_UVM_PT_PAGE - 8U))
-            ok = 0;
-    }
+    if (best != U64_MAX)
+        *best_ns = best;
     return ok;
 }
 
@@ -625,38 +627,8 @@ void nv_rs_uvm_pt_auto_log(u32 gpu_id, u32 mode, u32 reasons, u64 best_ns, u32 s
  * mapping, or with a round count out of range, when round_ns is left as it was). */
 int nv_rs_uvm_pt_probe_rounds(void *io_ptr, u64 *round_ns, u32 rounds)
 {
-    void __iomem *io = (void __iomem *)io_ptr;
-    int ok = 1;
-    u32 i;
-
-    if (!io || !round_ns || !rounds || rounds > 8U)
-        return 0;
-    for (i = 0; i < rounds; i++)
-        round_ns[i] =
-            nv_rs_pt_probe_burst(io, NV_RS_PT_PROBE_STORES, 8U, 0x6a40000000000000ULL);
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        writeq(0xca4a000000000000ULL | ((u64)i << 8), page);
-        writeq(0xca4a0000000000ffULL | ((u64)i << 8), page + NV_RS_UVM_PT_PAGE - 8U);
-    }
-    mb();
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        if (readq(page) != (0xca4a000000000000ULL | ((u64)i << 8)) ||
-            readq(page + NV_RS_UVM_PT_PAGE - 8U) != (0xca4a0000000000ffULL | ((u64)i << 8)))
-            ok = 0;
-    }
-    memset_io(io, 0, 8U * NV_RS_UVM_PT_PAGE);
-    mb();
-    for (i = 0; i < 8U; i++) {
-        u8 __iomem *page = (u8 __iomem *)io + (size_t)i * NV_RS_UVM_PT_PAGE;
-
-        if (readq(page) | readq(page + NV_RS_UVM_PT_PAGE - 8U))
-            ok = 0;
-    }
-    return ok;
+    return nv_rs_pt_probe_run_rounds(io_ptr, round_ns, rounds, 0x6a40000000000000ULL,
+                                     0xca4a000000000000ULL);
 }
 
 /* One line per uvm_pt_vidmem=4 decision (reasons: pt_pool.rs auto_reason bits; 32 = not GA100),
