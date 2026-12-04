@@ -77,6 +77,8 @@ Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkS
   - **8x8 P2P & NCCL Matrix (PCIe Gen4 x16):** `CMP <-> CMP` PHB reaches **`47.71 GB/s`** bidirectional P2P (`10.99 GB/s` NCCL P2P AllReduce at TP2, `10.97 GB/s` at TP4 and TP6 cross-NUMA `480 GiB`, `2.43x` vs SHM); `A100 <-> A100` reaches **`39.10 GB/s`** bidirectional. Mixed `CMP (64 GiB BAR1) -> A100 (128 GiB BAR1)` peer copies drop 40x to `0.68 GB/s` and sustained SM push triggers GSP timeout (`Xid 119`), so mixed A100+CMP groups should use `NCCL_P2P_DISABLE=1` / coherent sysmem (`5.88 us` TP2, `9.72 us` TP4, `16.14 us` TP8 wire AllReduce latency).
 - **Hygiene & parity:** Single-GPU `max_abs_diff = 0.000000e+00` (`exact_bytes = True`) across all `248,320` logits; multi-GPU `TP2 == TP4` character-for-character identical across 48 greedy tokens and exact top-1 `argmax` across TP2/TP4/TP8 (`0` Xids, `0` kernel warnings on module unload).
 
+- **vLLM SM80 Serving Companion ([vllm-ga100-turbo](https://github.com/darkmaniac7/vllm-ga100-turbo)):** Zero-fork vLLM plugin for GA100 / CMP 170HX pairing SM80 SASS AllReduce, Q8_0 dense and LM-head kernels, fused shared-expert, and half2-LOP3 MoE kernels (+52.2% Qwen3.5 TP1 decode, +64.6% TP4 decode, 2.53x GLM-5.3 TP4 prefill, and +20.1% TP8 decode on unmodified vLLM).
+
 ### Quick Start for GA100 / CMP 170HX
 
 ```sh
