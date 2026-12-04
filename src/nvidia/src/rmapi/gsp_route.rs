@@ -1357,6 +1357,77 @@ impl GspRouteTable {
         n
     }
 
+    /// True when at least one object-route slot is free for a new `(client, object)` handle.
+    pub fn has_object_slot_free(&self) -> bool {
+        if self.objects_hwm < MAX_GSP_OBJECTS {
+            return true;
+        }
+        let mut i = 0usize;
+        while i < self.objects_hwm {
+            if self.objects[i].0 == 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// True when at least one memory-route slot is free for a new `(client, object)` handle.
+    pub fn has_memory_slot_free(&self) -> bool {
+        if self.memories_hwm < MAX_GSP_MEMORIES {
+            return true;
+        }
+        let mut i = 0usize;
+        while i < self.memories_hwm {
+            if self.memories[i].client == 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Non-destructively collects `(gpu_id, fb_offset)` for every `owns_vram_pin` VRAM handle of
+    /// `client` parented under `h_device` or a matching child `CLASS_SUBDEVICE`. Used when a
+    /// parent free fails on GSP-RM so quarantine warnings fire while cleanup records stay intact.
+    pub fn collect_device_vram_pins<F: Fn(u32) -> Option<bool>>(
+        &self,
+        client: u32,
+        h_device: u32,
+        dev_gpu_id: u32,
+        classify_parent: F,
+        out_pins: &mut [(u32, u64)],
+    ) -> usize {
+        if client == 0 || h_device == 0 {
+            return 0;
+        }
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.memories_hwm && n < out_pins.len() {
+            let m = self.memories[i];
+            let parent_matches = if m.h_device == h_device {
+                true
+            } else if m.h_device == 0 {
+                false
+            } else {
+                match classify_parent(m.h_device) {
+                    Some(is_child) => is_child,
+                    None => {
+                        dev_gpu_id != 0
+                            && self.lookup_object(client, m.h_device)
+                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
+                    }
+                }
+            };
+            if m.client == client && parent_matches && m.is_video && m.owns_vram_pin {
+                out_pins[n] = (m.gpu_id, m.phys_or_token);
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
     /// Removes every `owns_vram_pin` VRAM handle of `client` parented under `h_device` or a
     /// matching child `CLASS_SUBDEVICE`. `classify_parent(parent)` returns `Some(true)` for a
     /// confirmed child of `h_device`, `Some(false)` for a known non-child (preserving handles

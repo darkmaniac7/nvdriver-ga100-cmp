@@ -16295,6 +16295,33 @@ unsafe fn gsp_exec_free(
     // routes still name the channels, before a freed ChID can be handed out again (stock
     // applies RC_TRIGGERED before a later free completes).
     gsp_rc_flush(Some(&*node), &*routes, GSP_RC_FLUSH_ALL);
+    // Preserve parent and child cleanup records when GSP-RM refuses a Device or Subdevice free:
+    // firmware may still reference the subtree, so keep all routes intact for a retry, client
+    // close, or verified teardown while still warning/quarantining child VRAM pins.
+    if !gsp_ok
+        && (obj_class == gsp_route::CLASS_DEVICE || obj_class == gsp_route::CLASS_SUBDEVICE)
+    {
+        let pin_buf = &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PINS);
+        let dev_vram_pins = if obj_class == gsp_route::CLASS_DEVICE {
+            routes.collect_device_vram_pins(
+                h_root,
+                h_obj,
+                gpu_id,
+                |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
+                pin_buf,
+            )
+        } else {
+            routes.collect_device_vram_pins(h_root, h_obj, 0, |_| Some(false), pin_buf)
+        };
+        let mut p_idx = 0usize;
+        while p_idx < dev_vram_pins {
+            let (gid, fb_off) = pin_buf[p_idx];
+            record_peer_vram_quarantine(gpu_id, gid, fb_off, 0);
+            p_idx += 1;
+        }
+        gsp_wr_u32(top, 12, gsp_st);
+        return Some(0);
+    }
     routes.remove_object(h_root, h_obj);
     let (dev_vram_pins, dev_dup_sysmem) = if obj_class == gsp_route::CLASS_DEVICE {
         let pins = routes.remove_device_vram_pins(
@@ -17084,7 +17111,9 @@ unsafe fn gsp_try_execute(
                 }
             }
             let mut retained_vram_pin: Option<(u32, u64)> = None;
-            if let Some(mut src_mem) = routes.lookup_memory(src_client, src_obj) {
+            let mut retained_sysmem: Option<(u64, bool)> = None;
+            let src_mem_opt = routes.lookup_memory(src_client, src_obj);
+            if let Some(mut src_mem) = src_mem_opt {
                 // Local CPU-RM VRAM pin dup:
                 // - Always for pinned VRAM handles (`owns_vram_pin`, R2/R24), AND
                 // - When `ga100_bar1_p2p=1` for cross-client (`dst_client != src_client`) or
@@ -17136,7 +17165,33 @@ unsafe fn gsp_try_execute(
                     }
                     // R2: src_mem is gsp_registered AND owns_vram_pin: retain pin across GSP 0x34.
                     retained_vram_pin = Some((src_mem.gpu_id, src_mem.phys_or_token));
+                } else if !src_mem.is_video && src_mem.phys_or_token != 0 {
+                    // Retain OS backing pages BEFORE issuing GSP 0x34 so there is zero window of
+                    // unretained firmware ownership if retaining or a compensating 0x29 fails.
+                    if !nv_rs_rmapi_os_retain_pages(src_mem.phys_or_token) {
+                        gsp_wr_u32(top, 24, status::INSUFFICIENT_RESOURCES.0);
+                        return Some(0);
+                    }
+                    retained_sysmem = Some((src_mem.phys_or_token, src_mem.gpu_cacheable));
                 }
+            }
+            if !routes.has_object_slot_free()
+                || (src_mem_opt.is_some() && !routes.has_memory_slot_free())
+            {
+                if let Some((gid, fb_off)) = retained_vram_pin {
+                    release_memory_backing(true, gid, fb_off);
+                }
+                if let Some((tok, _)) = retained_sysmem {
+                    nv_rs_rmapi_os_release_pages(tok);
+                }
+                nv_rs_rmapi_warn(
+                    warn_code::GSP_TRACKING_FULL,
+                    u64::from(h_class),
+                    u64::from(resolved_dst),
+                    0,
+                );
+                gsp_wr_u32(top, 24, status::INSUFFICIENT_RESOURCES.0);
+                return Some(0);
             }
             if let Err(st) = gsp_ensure_client_root(gpu_id, dst_client)
                 .and_then(|()| gsp_ensure_memory_registered(routes, gpu_id, src_client, src_obj))
@@ -17144,14 +17199,15 @@ unsafe fn gsp_try_execute(
                 if let Some((gid, fb_off)) = retained_vram_pin {
                     release_memory_backing(true, gid, fb_off);
                 }
+                if let Some((tok, _)) = retained_sysmem {
+                    nv_rs_rmapi_os_release_pages(tok);
+                }
                 gsp_wr_u32(top, 24, st.0);
                 return Some(0);
             }
             let gsp_st = crate::gsp_bringup::forward_escape(gpu_id, 0x34, top, &mut [])
                 .unwrap_or(status::INVALID_STATE);
             if gsp_st == nv_rs_abi::NvStatus::OK {
-                let mut retained_sysmem_token = 0u64;
-                let mut retained_sysmem_cached = false;
                 let mut tracked = routes.track_object(dst_client, resolved_dst, gpu_id, h_class);
                 if tracked {
                     if let Some(mut mem_meta) = routes.lookup_memory(src_client, src_obj) {
@@ -17159,24 +17215,13 @@ unsafe fn gsp_try_execute(
                         mem_meta.object = resolved_dst;
                         mem_meta.h_device = dst_parent;
                         mem_meta.gsp_registered = true;
-                        mem_meta.owns_os_ref = false;
+                        mem_meta.owns_os_ref = retained_sysmem.is_some();
                         mem_meta.owns_vram_pin = retained_vram_pin.is_some();
                         mem_meta.is_vmm_import = false;
                         if mem_meta.is_video && mem_meta.phys_or_token != 0 {
                             mem_meta.bar1_offset = mem_meta.phys_or_token;
                         }
-                        if !mem_meta.is_video && mem_meta.phys_or_token != 0 {
-                            if nv_rs_rmapi_os_retain_pages(mem_meta.phys_or_token) {
-                                mem_meta.owns_os_ref = true;
-                                retained_sysmem_token = mem_meta.phys_or_token;
-                                retained_sysmem_cached = mem_meta.gpu_cacheable;
-                            } else {
-                                tracked = false;
-                            }
-                        }
-                        if tracked {
-                            tracked = routes.track_memory(mem_meta);
-                        }
+                        tracked = routes.track_memory(mem_meta);
                         if tracked && mem_meta.is_video {
                             fb_taint_shared(
                                 mem_meta.gpu_id,
@@ -17200,20 +17245,22 @@ unsafe fn gsp_try_execute(
                             record_peer_vram_quarantine(gpu_id, gid, fb_off, 0);
                         }
                     }
-                    if freed && retained_sysmem_token != 0 {
-                        let evict_ok = if retained_sysmem_cached {
-                            flush_gpu_l2_sysmem(
-                                gpu_id,
-                                crate::gsp_bringup::evict_reason::DUP_FREE,
-                                resolved_dst,
-                            )
-                        } else {
-                            true
-                        };
-                        if evict_ok {
-                            nv_rs_rmapi_os_release_pages(retained_sysmem_token);
-                        } else {
-                            record_l2_quarantined_token(gpu_id, retained_sysmem_token);
+                    if let Some((tok, cached)) = retained_sysmem {
+                        if freed {
+                            let evict_ok = if cached {
+                                flush_gpu_l2_sysmem(
+                                    gpu_id,
+                                    crate::gsp_bringup::evict_reason::DUP_FREE,
+                                    resolved_dst,
+                                )
+                            } else {
+                                true
+                            };
+                            if evict_ok {
+                                nv_rs_rmapi_os_release_pages(tok);
+                            } else {
+                                record_l2_quarantined_token(gpu_id, tok);
+                            }
                         }
                     }
                     gsp_wr_u32(top, 24, st.0);
@@ -17229,6 +17276,9 @@ unsafe fn gsp_try_execute(
             } else {
                 if let Some((gid, fb_off)) = retained_vram_pin {
                     release_memory_backing(true, gid, fb_off);
+                }
+                if let Some((tok, _)) = retained_sysmem {
+                    nv_rs_rmapi_os_release_pages(tok);
                 }
                 gsp_wr_u32(top, 24, gsp_st.0);
             }
@@ -26045,6 +26095,7 @@ mod ga100_p2p_ipc_tests {
 
     static MOCK_FWD_FAIL_C8: AtomicBool = AtomicBool::new(false);
     static MOCK_FWD_FAIL_29: AtomicBool = AtomicBool::new(false);
+    static MOCK_FWD_FAIL_34: AtomicBool = AtomicBool::new(false);
     static MOCK_FWD_LOG: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
     fn mock_fwd(
@@ -26058,6 +26109,9 @@ mod ga100_p2p_ipc_tests {
             return Some(status::INVALID_STATE);
         }
         if escape == 0x29 && MOCK_FWD_FAIL_29.load(Ordering::SeqCst) {
+            return Some(status::INVALID_STATE);
+        }
+        if escape == 0x34 && MOCK_FWD_FAIL_34.load(Ordering::SeqCst) {
             return Some(status::INVALID_STATE);
         }
         Some(status::OK)
@@ -26108,6 +26162,7 @@ mod ga100_p2p_ipc_tests {
                 crate::gsp_bringup::tests::TEST_L2_EVICT_ENABLED.swap(false, Ordering::SeqCst);
             MOCK_FWD_FAIL_C8.store(false, Ordering::SeqCst);
             MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
+            MOCK_FWD_FAIL_34.store(false, Ordering::SeqCst);
             two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(1000, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_TOKEN.store(0, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_RO_TOKEN.store(0, Ordering::SeqCst);
@@ -26351,6 +26406,7 @@ mod ga100_p2p_ipc_tests {
             two_session_gr_tests::MOCK_USER_MAP_OK.store(false, Ordering::SeqCst);
             MOCK_FWD_FAIL_C8.store(false, Ordering::SeqCst);
             MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
+            MOCK_FWD_FAIL_34.store(false, Ordering::SeqCst);
             two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(1000, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_TOKEN.store(0, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_RO_TOKEN.store(0, Ordering::SeqCst);
@@ -28513,11 +28569,12 @@ mod ga100_p2p_ipc_tests {
                 is_vmm_import: true,
             }));
 
-            // 1. FAIL_RETAIN_PAGES=true: same-GPU 0x34 dup MUST roll back GSP-RM (send 0x29),
-            //    return INSUFFICIENT_RESOURCES, and leave no route!
+            // 1a. FAIL_RETAIN_PAGES=true: same-GPU 0x34 dup retains backing BEFORE issuing GSP
+            //     0x34, so failure returns INSUFFICIENT_RESOURCES with ZERO firmware RPCs!
             let h_fail = 0x5c00_3e54u32;
             two_session_gr_tests::FAIL_RETAIN_PAGES.store(true, Ordering::SeqCst);
             MOCK_FWD_LOG.lock().unwrap().clear();
+            super::tests::RELEASED.lock().unwrap().clear();
             let mut top34 = [0u8; 0x1c];
             gsp_wr_u32(&mut top34, 0, f.client_a);
             gsp_wr_u32(&mut top34, 4, DEV0_A);
@@ -28533,8 +28590,27 @@ mod ga100_p2p_ipc_tests {
             assert!(routes.lookup_object(f.client_a, h_fail).is_none());
             assert!(routes.lookup_memory(f.client_a, h_fail).is_none());
             assert!(
-                MOCK_FWD_LOG.lock().unwrap().iter().any(|&(g, esc)| g == GPU0 && esc == 0x29),
-                "S3: failed sysmem retain on same-GPU 0x34 must roll back with GSP 0x29"
+                MOCK_FWD_LOG.lock().unwrap().is_empty(),
+                "S3: failed sysmem retain must reject before calling GSP 0x34"
+            );
+            assert!(super::tests::RELEASED.lock().unwrap().is_empty());
+
+            // 1b. Retain succeeds but GSP 0x34 fails: pre-retained backing is released cleanly
+            //     exactly once and no route is left behind.
+            MOCK_FWD_FAIL_34.store(true, Ordering::SeqCst);
+            MOCK_FWD_LOG.lock().unwrap().clear();
+            super::tests::RELEASED.lock().unwrap().clear();
+            gsp_wr_u32(&mut top34, 24, 0);
+            let res = gsp_try_execute(&mut *f.node, &call34, &mut top34, &mut [], &mut [], &mut w);
+            MOCK_FWD_FAIL_34.store(false, Ordering::SeqCst);
+            assert_eq!(res, Some(0));
+            assert_eq!(gsp_rd_u32(&top34, 24), status::INVALID_STATE.0);
+            assert!(routes.lookup_object(f.client_a, h_fail).is_none());
+            assert!(routes.lookup_memory(f.client_a, h_fail).is_none());
+            assert_eq!(
+                super::tests::RELEASED.lock().unwrap().iter().filter(|&&t| t == tok).count(),
+                1,
+                "S3: failed GSP 0x34 must release the pre-retained backing ref exactly once"
             );
 
             // 2. With retain succeeding: same-GPU 0x34 dup clears is_vmm_import so 0x0041_0118
@@ -28858,6 +28934,194 @@ mod ga100_p2p_ipc_tests {
                 ((peer_pte >> 8) & 0x0000_00ff_ffff_ffff) << 12,
                 BAR1_PHYS_0 + off_ro
             );
+        }
+    }
+
+    #[test]
+    fn safety4_failed_parent_free_preserves_cleanup_records_until_retry_or_client_close() {
+        unsafe {
+            // Case 1: failed Subdevice and Device 0x29 preserve routes until a subsequent retry succeeds.
+            {
+                let mut f = Ga100P2pFixture::new(true, true);
+                let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+                let dev1_b = 0x5c00_1db1u32;
+                let sub1_b = 0x5c00_20b1u32;
+                let call2b = Call { caller: caller_for(OWNER_B, false), escape: 0x2b, control_node: true };
+                let mut w = UserWrites::default();
+                let mut top_d = [0u8; 0x30];
+                gsp_wr_u32(&mut top_d, 0, f.client_b);
+                gsp_wr_u32(&mut top_d, 4, f.client_b);
+                gsp_wr_u32(&mut top_d, 8, dev1_b);
+                gsp_wr_u32(&mut top_d, 12, gsp_route::CLASS_DEVICE);
+                gsp_wr_u64(&mut top_d, 16, 1);
+                gsp_wr_u32(&mut top_d, 24, 56);
+                let mut dev_p = [0u8; 56];
+                gsp_wr_u32(&mut dev_p, 0, 1); // instance 1 -> GPU1
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_d, &mut dev_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_d, 40), status::OK.0);
+
+                let mut top_s = [0u8; 0x30];
+                gsp_wr_u32(&mut top_s, 0, f.client_b);
+                gsp_wr_u32(&mut top_s, 4, dev1_b);
+                gsp_wr_u32(&mut top_s, 8, sub1_b);
+                gsp_wr_u32(&mut top_s, 12, gsp_route::CLASS_SUBDEVICE);
+                gsp_wr_u64(&mut top_s, 16, 1);
+                gsp_wr_u32(&mut top_s, 24, 4);
+                let mut sub_p = [0u8; 4];
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_s, &mut sub_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_s, 40), status::OK.0);
+
+                // Export VRAM from GPU0 and import under dev1_b and sub1_b.
+                let h_src = 0x5c00_f201u32;
+                let off = f.alloc_vram(
+                    f.client_a, OWNER_A, h_src, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                    UserBar1Placement::PreferBar1, true,
+                );
+                let mut p35 = [0u8; 24];
+                gsp_wr_u32(&mut p35, 0, 1);
+                gsp_wr_u32(&mut p35, 4, DEV0_A);
+                gsp_wr_u32(&mut p35, 12, h_src);
+                gsp_wr_u32(&mut p35, 16, 81);
+                assert_eq!(f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d05, &mut p35), Some(status::OK.0));
+
+                let (h_pin_dev, h_pin_sub) = (0x5c00_f210u32, 0x5c00_f211u32);
+                for (parent, h) in [(dev1_b, h_pin_dev), (sub1_b, h_pin_sub)] {
+                    let mut p36 = [0u8; 20];
+                    gsp_wr_u32(&mut p36, 0, 81);
+                    gsp_wr_u32(&mut p36, 4, 1);
+                    gsp_wr_u32(&mut p36, 12, parent);
+                    gsp_wr_u32(&mut p36, 16, h);
+                    assert_eq!(f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d06, &mut p36), Some(status::OK.0));
+                    let pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                    assert_eq!(f.node.server.share_resource(f.client_b, h, &pol), status::OK);
+                }
+
+                let (h_sys_dev, tok_dev) = (0x5c00_f220u32, 0xf220_0000u64);
+                let (h_sys_sub, tok_sub) = (0x5c00_f221u32, 0xf221_0000u64);
+                for (h, parent, tok) in [(h_sys_dev, dev1_b, tok_dev), (h_sys_sub, sub1_b, tok_sub)] {
+                    assert!(routes.track_object(f.client_b, h, GPU1, 0x003e));
+                    assert!(routes.track_memory(GspMemoryMeta {
+                        client: f.client_b,
+                        object: h,
+                        gpu_id: GPU1,
+                        class: 0x003e,
+                        is_video: false,
+                        gpu_cacheable: false,
+                        gsp_registered: false,
+                        pte_kind: 0,
+                        phys_or_token: tok,
+                        bar1_offset: 0,
+                        size: 0x1000,
+                        p2p_owner: 0,
+                        h_device: parent,
+                        os02_flags: 0,
+                        owns_os_ref: true,
+                        owns_vram_pin: false,
+                        read_only: false,
+                        is_vmm_import: true,
+                    }));
+                    let pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                    assert_eq!(f.node.server.share_resource(f.client_b, h, &pol), status::OK);
+                }
+                assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 3);
+
+                // Failing 0x29 on sub1_b and dev1_b must preserve ALL routes and release nothing.
+                MOCK_FWD_FAIL_29.store(true, Ordering::SeqCst);
+                super::tests::RELEASED.lock().unwrap().clear();
+                let call29 = Call { caller: caller_for(OWNER_B, false), escape: 0x29, control_node: true };
+                for (parent, obj) in [(dev1_b, sub1_b), (f.client_b, dev1_b)] {
+                    two_session_gr_tests::LAST_WARN_CODE.store(0, Ordering::SeqCst);
+                    let mut top29 = [0u8; 0x10];
+                    gsp_wr_u32(&mut top29, 0, f.client_b);
+                    gsp_wr_u32(&mut top29, 4, parent);
+                    gsp_wr_u32(&mut top29, 8, obj);
+                    assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+                    assert_eq!(gsp_rd_u32(&top29, 12), status::INVALID_STATE.0);
+                    assert_eq!(two_session_gr_tests::LAST_WARN_CODE.load(Ordering::SeqCst), 15);
+                }
+                assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 3);
+                assert!(super::tests::RELEASED.lock().unwrap().is_empty());
+                assert!(routes.lookup_object(f.client_b, sub1_b).is_some());
+                assert!(routes.lookup_object(f.client_b, dev1_b).is_some());
+                assert!(routes.lookup_memory(f.client_b, h_pin_sub).is_some());
+                assert!(routes.lookup_memory(f.client_b, h_pin_dev).is_some());
+                assert!(routes.lookup_memory(f.client_b, h_sys_sub).is_some());
+                assert!(routes.lookup_memory(f.client_b, h_sys_dev).is_some());
+
+                // Once GSP-RM recovers, retrying dev1_b free drops both Device and Subdevice
+                // cleanup records cleanly and releases all VRAM pins and OS sysmem refs!
+                MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
+                let mut top29 = [0u8; 0x10];
+                gsp_wr_u32(&mut top29, 0, f.client_b);
+                gsp_wr_u32(&mut top29, 4, f.client_b);
+                gsp_wr_u32(&mut top29, 8, dev1_b);
+                assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+                assert_eq!(gsp_rd_u32(&top29, 12), status::OK.0);
+                assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 1);
+                assert!(routes.lookup_memory(f.client_b, h_pin_dev).is_none());
+                assert!(routes.lookup_memory(f.client_b, h_pin_sub).is_none());
+                assert!(routes.lookup_memory(f.client_b, h_sys_dev).is_none());
+                assert!(routes.lookup_memory(f.client_b, h_sys_sub).is_none());
+                let rel = super::tests::RELEASED.lock().unwrap();
+                assert_eq!(rel.iter().filter(|&&t| t == tok_dev).count(), 1);
+                assert_eq!(rel.iter().filter(|&&t| t == tok_sub).count(), 1);
+            }
+
+            // Case 2: failed Device 0x29 followed by successful client close releases preserved records.
+            {
+                let mut f = Ga100P2pFixture::new(true, true);
+                let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+                let h_sys = 0x5c00_f230u32;
+                let tok = 0xf230_0000u64;
+                assert!(routes.track_object(f.client_b, h_sys, GPU1, 0x003e));
+                assert!(routes.track_memory(GspMemoryMeta {
+                    client: f.client_b,
+                    object: h_sys,
+                    gpu_id: GPU1,
+                    class: 0x003e,
+                    is_video: false,
+                    gpu_cacheable: false,
+                    gsp_registered: false,
+                    pte_kind: 0,
+                    phys_or_token: tok,
+                    bar1_offset: 0,
+                    size: 0x1000,
+                    p2p_owner: 0,
+                    h_device: DEV1_B,
+                    os02_flags: 0,
+                    owns_os_ref: true,
+                    owns_vram_pin: false,
+                    read_only: false,
+                    is_vmm_import: true,
+                }));
+                MOCK_FWD_FAIL_29.store(true, Ordering::SeqCst);
+                super::tests::RELEASED.lock().unwrap().clear();
+                let mut top29 = [0u8; 0x10];
+                gsp_wr_u32(&mut top29, 0, f.client_b);
+                gsp_wr_u32(&mut top29, 4, f.client_b);
+                gsp_wr_u32(&mut top29, 8, DEV1_B);
+                let call29 = Call { caller: caller_for(OWNER_B, false), escape: 0x29, control_node: true };
+                assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+                assert_eq!(gsp_rd_u32(&top29, 12), status::INVALID_STATE.0);
+                assert!(routes.lookup_memory(f.client_b, h_sys).is_some());
+                assert!(super::tests::RELEASED.lock().unwrap().is_empty());
+
+                MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
+                assert!(routes.mark_client_mirrored(GPU1, f.client_b));
+                gsp_free_client_roots(&*f.node, f.client_b);
+                assert!(routes.lookup_memory(f.client_b, h_sys).is_none());
+                assert_eq!(
+                    super::tests::RELEASED.lock().unwrap().iter().filter(|&&t| t == tok).count(),
+                    1
+                );
+            }
         }
     }
 }
