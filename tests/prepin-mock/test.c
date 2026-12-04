@@ -362,7 +362,88 @@ static void test_budget(void)
     mock_budget_allocated = 0;
     mock_budget_pooled = 0;
     mock_assert_clean("concurrent budget");
-    cases += 30;
+
+    /* Concurrent ordinary sysmem alloc + early pin_mode=1 prepin sharing one budget,
+     * including atomic pool-to-reserved transfers and mid-alloc pool trim races. */
+    {
+        struct nv_rs_prepin_budget sb = { 0, 0, 0 };
+        u64 ord_res = 0;
+
+        /* Case A (no pool): ordinary alloc reserves 600; concurrent early prepin asking 401
+         * is denied while asking 400 fits exactly (600 + 400 == 1000). */
+        assert(nv_rs_prepin_budget_try_reserve_alloc(&sb, 600, 0, MAX_PAGES, &ord_res));
+        assert(ord_res == 600 && sb.reserved == 600);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 401, MAX_PAGES));
+        assert(nv_rs_prepin_budget_try_reserve(&sb, 400, MAX_PAGES));
+        assert(sb.reserved == 1000);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 1, MAX_PAGES));
+        /* Ordinary alloc unwind releases only its 600; prepin's 400 stays reserved. */
+        nv_rs_prepin_budget_release(&sb, ord_res);
+        assert(sb.reserved == 400 && sb.allocated == 0);
+        nv_rs_prepin_budget_commit(&sb, 400);
+        assert(sb.reserved == 0 && sb.allocated == 400);
+
+        /* Case B (pool reuse + atomic pool transfer): allocated=200, pooled=500 (all reusable),
+         * ordinary alloc asks 600 -> net_new=100 reserved (total 800 <= 1000). Concurrent prepin
+         * asking 300 is denied; prepin asking 200 succeeds (total 1000). */
+        sb.allocated = 200;
+        sb.pooled = 500;
+        sb.reserved = 0;
+        assert(nv_rs_prepin_budget_try_reserve_alloc(&sb, 600, 500, MAX_PAGES, &ord_res));
+        assert(ord_res == 100 && sb.reserved == 100);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 300, MAX_PAGES));
+        assert(nv_rs_prepin_budget_try_reserve(&sb, 200, MAX_PAGES));
+        assert(sb.reserved == 300);
+        /* Ordinary alloc pops all 500 pooled pages: pooled 500->0 and reserved 300->800 atomically
+         * so total allocated+pooled+reserved stays 1000 with zero transient dip! */
+        nv_rs_prepin_budget_transfer_pool(&sb, 0, 500);
+        ord_res += 500;
+        assert(ord_res == 600 && sb.pooled == 0 && sb.reserved == 800);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 1, MAX_PAGES));
+        /* Commit ordinary alloc (600) and prepin (200) -> allocated=1000, reserved=0, pooled=0. */
+        nv_rs_prepin_budget_commit(&sb, ord_res);
+        assert(sb.allocated == 800 && sb.reserved == 200);
+        nv_rs_prepin_budget_commit(&sb, 200);
+        assert(sb.allocated == 1000 && sb.reserved == 0 && sb.pooled == 0);
+
+        /* Case C (covered 100% by pool, net_new == 0): allocated=500, pooled=500, ordinary alloc
+         * asks 300 -> net_new=0; transfer 300 out of pool leaves pooled=200, reserved=300; a
+         * concurrent prepin asking 1 page is still denied (500 + 200 + 300 == 1000). */
+        sb.allocated = 500;
+        sb.pooled = 500;
+        sb.reserved = 0;
+        assert(nv_rs_prepin_budget_try_reserve_alloc(&sb, 300, 500, MAX_PAGES, &ord_res));
+        assert(ord_res == 0 && sb.reserved == 0);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 1, MAX_PAGES));
+        nv_rs_prepin_budget_transfer_pool(&sb, 200, 300);
+        ord_res += 300;
+        assert(sb.pooled == 200 && sb.reserved == 300);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 1, MAX_PAGES));
+        nv_rs_prepin_budget_commit(&sb, ord_res);
+        assert(sb.allocated == 800 && sb.pooled == 200 && sb.reserved == 0);
+
+        /* Case D (concurrent client-close trim shrinks pool before pop, and prepin claims the
+         * trimmed headroom): ordinary alloc's deficit reserve must fail cleanly and unwind. */
+        sb.allocated = 200;
+        sb.pooled = 500;
+        sb.reserved = 0;
+        assert(nv_rs_prepin_budget_try_reserve_alloc(&sb, 600, 500, MAX_PAGES, &ord_res));
+        assert(ord_res == 100 && sb.reserved == 100);
+        /* Trim frees 300 from pool; prepin grabs 400 (200 + 200 + 100 + 400 = 900). */
+        sb.pooled = 200;
+        assert(nv_rs_prepin_budget_try_reserve(&sb, 400, MAX_PAGES));
+        /* Ordinary alloc pops remaining 200 (pooled=0, reserved=700, ord_res=300), needs 300 more. */
+        nv_rs_prepin_budget_transfer_pool(&sb, 0, 200);
+        ord_res += 200;
+        assert(ord_res == 300 && sb.reserved == 700);
+        assert(!nv_rs_prepin_budget_try_reserve(&sb, 600 - ord_res, MAX_PAGES));
+        /* Unwind releases ord_res=300; prepin's 400 remains intact. */
+        nv_rs_prepin_budget_release(&sb, ord_res);
+        assert(sb.reserved == 400 && sb.allocated == 200 && sb.pooled == 0);
+        nv_rs_prepin_budget_release(&sb, 400);
+        assert(sb.reserved == 0);
+    }
+    cases += 60;
 }
 
 /* 4. the order in rmapi_node.c */
@@ -507,6 +588,16 @@ static void test_source(const char *path)
     at(take, e, "        if (!alloc) {\n", "the pin under the lock when nothing was taken");
     at(take, e, "nv_rs_prepin_reserve(count, max_pages)", "fallback atomic budget reserve");
     at(take, e, "nv_rs_pin_budget_commit(count);", "atomic reservation commit transfer");
+
+    /* Ordinary sysmem allocation shares the same nv_rs_pin_budget_lock reservation + pool transfer. */
+    body_of("static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,\n"
+            "                                           u32 cache, s32 node, u64 *token)\n{",
+            &s, &e);
+    p = at(s, e, "nv_rs_pin_budget_try_reserve_alloc(count, reusable, max_pages, &alloc_reserved)",
+           "ordinary alloc atomic budget reserve");
+    at(p, e, "kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL)", "kvzalloc after reserve");
+    at(p, e, "nv_rs_prepin_unreserve(alloc_reserved);", "ordinary alloc unwind release");
+    at(p, e, "nv_rs_pin_budget_commit(alloc_reserved);", "ordinary alloc atomic commit");
     free(source);
     cases += 25;
 }

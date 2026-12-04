@@ -546,12 +546,25 @@ static void nv_rs_pin_budget_commit(u64 count)
     spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
 }
 
-static void nv_rs_pin_budget_add_alloc(u64 count)
+static bool nv_rs_pin_budget_try_reserve_alloc(u64 count, u64 reusable, u64 max_pages,
+                                               u64 *out_reserved)
+{
+    unsigned long flags;
+    bool ok;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    ok = nv_rs_prepin_budget_try_reserve_alloc(&nv_rs_pin_budget, count, reusable, max_pages,
+                                               out_reserved);
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+    return ok;
+}
+
+static void nv_rs_pin_budget_pop_pool(u64 new_pooled, u64 popped)
 {
     unsigned long flags;
 
     spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
-    nv_rs_pin_budget.allocated += count;
+    nv_rs_prepin_budget_transfer_pool(&nv_rs_pin_budget, new_pooled, popped);
     spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
 }
 
@@ -1100,7 +1113,7 @@ static u64 nv_rs_sysmem_pool_pop_batch(struct page **pages, u64 count, u64 *clea
         nv_rs_sysmem_pool_pages--;
         pages[have++] = page;
     }
-    nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
+    nv_rs_pin_budget_pop_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages, have);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
     if (clear_ns)
         t0 = ktime_get_ns();
@@ -1124,7 +1137,7 @@ static u64 nv_rs_sysmem_wc_pool_pop_batch(struct page **pages, u64 count, u64 *c
         nv_rs_sysmem_wc_pool_pages--;
         pages[have++] = page;
     }
-    nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
+    nv_rs_pin_budget_pop_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages, have);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
     if (clear_ns)
         t0 = ktime_get_ns();
@@ -1741,7 +1754,8 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
 {
     struct nv_rs_rmapi_alloc *alloc;
     u64 have_wc = 0, have = 0;
-    u64 wb_pool, wc_pool, total_pool, reusable, non_reusable, projected;
+    u64 wb_pool, wc_pool, total_pool, reusable;
+    u64 max_pages, alloc_reserved = 0;
     struct nv_rs_sysmem_alloc_note note = { 0 };
     u64 t0 = 0, bulk_from;
     bool timed;
@@ -1766,40 +1780,40 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
             return NV_RS_STATUS_NO_MEMORY;
     }
     /* Driver pages held after this call: WC allocations can reuse both WC and WB pools,
-     * while WB/UC allocations reuse only the WB pool and trim WC pages under pressure. */
-    if (count > nv_rs_rmapi_total_max_pages())
+     * while WB/UC allocations reuse only the WB pool and trim WC pages under pressure.
+     * Atomically reserve the net new pages under nv_rs_pin_budget_lock before allocation
+     * so concurrent pin_mode=1 callers and ordinary allocations share one strict ceiling. */
+    max_pages = nv_rs_rmapi_total_max_pages();
+    if (count > max_pages)
         return NV_RS_STATUS_NO_MEMORY;
     {
         bool want_numa = (node >= 0 && node < MAX_NUMNODES && node_online(node));
-        u64 reserved = nv_rs_pin_budget_reserved();
         wb_pool = READ_ONCE(nv_rs_sysmem_pool_pages);
         wc_pool = READ_ONCE(nv_rs_sysmem_wc_pool_pages);
         total_pool = wb_pool + wc_pool;
         /* F6: want_numa skips the NUMA-unaware pools, so treat the whole pool as non-reusable. */
         reusable = want_numa ? 0 : ((cache == 2) ? total_pool : wb_pool);
-        non_reusable = total_pool - reusable;
-        projected = nv_rs_rmapi_alloc_total + reserved + non_reusable +
-                    (reusable > count ? reusable : count);
-        if (projected > nv_rs_rmapi_total_max_pages()) {
-            if (total_pool > 0 && READ_ONCE(system_memory_pool_retain_mb) >= 0 &&
-                nv_rs_rmapi_alloc_total + reserved + count <= nv_rs_rmapi_total_max_pages()) {
+        if (!nv_rs_pin_budget_try_reserve_alloc(count, reusable, max_pages, &alloc_reserved)) {
+            if (total_pool > 0 && READ_ONCE(system_memory_pool_retain_mb) >= 0) {
                 u64 keep = want_numa ? 0 : ((cache == 2) ? count : min_t(u64, wb_pool, count));
                 nv_rs_rmapi_trim_page_pools_ordered((unsigned long)keep, want_numa || cache != 2);
-                reserved = nv_rs_pin_budget_reserved();
                 wb_pool = READ_ONCE(nv_rs_sysmem_pool_pages);
                 wc_pool = READ_ONCE(nv_rs_sysmem_wc_pool_pages);
                 total_pool = wb_pool + wc_pool;
                 reusable = want_numa ? 0 : ((cache == 2) ? total_pool : wb_pool);
-                non_reusable = total_pool - reusable;
-                projected = nv_rs_rmapi_alloc_total + reserved + non_reusable +
-                            (reusable > count ? reusable : count);
-            }
-            if (projected > nv_rs_rmapi_total_max_pages())
+                if (!nv_rs_pin_budget_try_reserve_alloc(count, reusable, max_pages,
+                                                        &alloc_reserved))
+                    return NV_RS_STATUS_NO_MEMORY;
+            } else {
                 return NV_RS_STATUS_NO_MEMORY;
+            }
         }
         alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
-        if (!alloc)
+        if (!alloc) {
+            if (alloc_reserved)
+                nv_rs_prepin_unreserve(alloc_reserved);
             return NV_RS_STATUS_NO_MEMORY;
+        }
         timed = nv_rs_gsp_debug_enabled();
         /* sysmem_large_pte=2: whole 512-page slots from order-9 blocks first; the tail, and
          * everything after a block that was not available, takes the order-0 path below. */
@@ -1807,9 +1821,25 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
                           (nv_rs_gsp_vmm_ipc() && (want_numa || page == (2ULL << 20))))
                          ? 2U : 0U;
         if (nv_rs_sysmem_chunk_eligible(chunk_mode, cache, contiguous, count)) {
-            if (nv_rs_sysmem_chunk_budget_ok(nv_rs_rmapi_alloc_total + reserved,
-                                             nv_rs_sysmem_pool_total_pages(), count,
-                                             nv_rs_rmapi_total_max_pages())) {
+            bool chunk_budget_ok = true;
+            /* Chunking allocates fresh order-9 blocks without popping the order-0 pool, so
+             * atomically top up the reservation to all `count` pages before carving chunks. */
+            if (alloc_reserved < count) {
+                u64 extra = count - alloc_reserved;
+                if (nv_rs_prepin_reserve(extra, max_pages))
+                    alloc_reserved = count;
+                else
+                    chunk_budget_ok = false;
+            }
+            if (chunk_budget_ok) {
+                u64 total_reserved = nv_rs_pin_budget_reserved();
+                u64 other_reserved =
+                    total_reserved >= alloc_reserved ? total_reserved - alloc_reserved : 0;
+                chunk_budget_ok = nv_rs_sysmem_chunk_budget_ok(
+                    nv_rs_rmapi_alloc_total + other_reserved, nv_rs_sysmem_pool_total_pages(),
+                    count, max_pages);
+            }
+            if (chunk_budget_ok) {
                 bool chunk_failed;
 
                 if (timed)
@@ -1818,16 +1848,16 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
                     have = nv_rs_sysmem_chunk_fill_node(alloc->pages, count, node, &chunk_failed);
                 else
                     have = nv_rs_sysmem_chunk_fill(alloc->pages, count, &chunk_failed);
-            if (timed)
-                note.chunk_ns = ktime_get_ns() - t0;
-            note.blocks = have / NV_RS_SYSMEM_CHUNK_PAGES;
-            /* The record's counters move once the record is made (below). */
-            if (have)
-                alloc->chunked = true;
-            if (chunk_failed) {
-                note.chunk_flags |= 1;
-                atomic64_inc(&nv_rs_spc[NV_RS_SPC_CHUNK_FAILS]);
-            }
+                if (timed)
+                    note.chunk_ns = ktime_get_ns() - t0;
+                note.blocks = have / NV_RS_SYSMEM_CHUNK_PAGES;
+                /* The record's counters move once the record is made (below). */
+                if (have)
+                    alloc->chunked = true;
+                if (chunk_failed) {
+                    note.chunk_flags |= 1;
+                    atomic64_inc(&nv_rs_spc[NV_RS_SPC_CHUNK_FAILS]);
+                }
             } else {
                 note.chunk_flags |= 2;
                 atomic64_inc(&nv_rs_spc[NV_RS_SPC_CHUNK_BUDGET]);
@@ -1837,16 +1867,50 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
             note.pool_pages = have;
             t0 = ktime_get_ns();
         }
-        /* Skip the NUMA-unaware global order-0 pool when a specific NUMA node was requested. */
+        /* Skip the NUMA-unaware global order-0 pool when a specific NUMA node was requested.
+         * Popped pool pages transfer atomically from pooled -> reserved inside the pool lock. */
         if (!want_numa) {
+            u64 popped = 0;
             if (cache == 2) {
                 have_wc = nv_rs_sysmem_wc_pool_pop_batch(alloc->pages, count,
                                                          timed ? &note.clear_ns : NULL);
                 have = have_wc;
+                popped += have_wc;
             }
-            if (have < count)
-                have += nv_rs_sysmem_pool_pop_batch(&alloc->pages[have], count - have,
-                                                    timed ? &note.clear_ns : NULL);
+            if (have < count) {
+                u64 wb_popped = nv_rs_sysmem_pool_pop_batch(&alloc->pages[have], count - have,
+                                                            timed ? &note.clear_ns : NULL);
+                have += wb_popped;
+                popped += wb_popped;
+            }
+            alloc_reserved += popped;
+            if (alloc_reserved > count) {
+                nv_rs_prepin_unreserve(alloc_reserved - count);
+                alloc_reserved = count;
+            }
+        }
+        /* If a concurrent client-close trim shrank the pool before our pop, atomically reserve
+         * the remaining pages before allocating fresh OS pages so ceiling is never exceeded. */
+        if (alloc_reserved < count) {
+            u64 deficit = count - alloc_reserved;
+            if (!nv_rs_prepin_reserve(deficit, max_pages)) {
+                if (have_wc) {
+                    u64 kept_wc = nv_rs_rmapi_restore_pages_wb(alloc->pages, have_wc);
+                    if (kept_wc)
+                        nv_rs_rmapi_release_page_array(alloc->pages, kept_wc);
+                }
+                if (have > have_wc) {
+                    if (alloc->chunked && !have_wc)
+                        nv_rs_sysmem_chunk_release(alloc->pages, have);
+                    else
+                        nv_rs_rmapi_release_page_array(&alloc->pages[have_wc], have - have_wc);
+                }
+                kvfree(alloc);
+                if (alloc_reserved)
+                    nv_rs_prepin_unreserve(alloc_reserved);
+                return NV_RS_STATUS_NO_MEMORY;
+            }
+            alloc_reserved = count;
         }
     }
     if (timed) {
@@ -1887,9 +1951,15 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
                 if (kept_wc)
                     nv_rs_rmapi_release_page_array(alloc->pages, kept_wc);
             }
-            if (have > have_wc)
-                nv_rs_rmapi_release_page_array(&alloc->pages[have_wc], have - have_wc);
+            if (have > have_wc) {
+                if (alloc->chunked && !have_wc)
+                    nv_rs_sysmem_chunk_release(alloc->pages, have);
+                else
+                    nv_rs_rmapi_release_page_array(&alloc->pages[have_wc], have - have_wc);
+            }
             kvfree(alloc);
+            if (alloc_reserved)
+                nv_rs_prepin_unreserve(alloc_reserved);
             return NV_RS_STATUS_NO_MEMORY;
         }
         have++;
@@ -1919,6 +1989,8 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
                     if (tail_usable)
                         nv_rs_rmapi_release_page_array(&alloc->pages[have_wc], tail_usable);
                     kvfree(alloc);
+                    if (alloc_reserved)
+                        nv_rs_prepin_unreserve(alloc_reserved);
                     return NV_RS_STATUS_NO_MEMORY;
                 }
             }
@@ -1931,6 +2003,8 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
             /* Some pages could not be returned to write-back and were leaked: fail. */
             nv_rs_rmapi_release_page_array(alloc->pages, usable);
             kvfree(alloc);
+            if (alloc_reserved)
+                nv_rs_prepin_unreserve(alloc_reserved);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
@@ -1938,7 +2012,7 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
     alloc->users = 1;
     alloc->rm_freed = false;
     nv_rs_rmapi_alloc_total += count;
-    nv_rs_pin_budget_add_alloc(count);
+    nv_rs_pin_budget_commit(alloc_reserved);
     nv_rs_rmapi_alloc_insert(alloc);
     *token = alloc->token;
     /* All three hang on the flag of a record that was made. A request that failed after its

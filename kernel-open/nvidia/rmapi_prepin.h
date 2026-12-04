@@ -127,13 +127,14 @@ struct nv_rs_prepin_budget {
     u64 reserved;  /* in-flight early/fallback pin reservations not yet committed or released */
 };
 
-/* Overflow-safe ceiling check for `allocated + pooled + other_reserved + count <= max_pages`. */
-static inline bool nv_rs_prepin_ceiling_ok(u64 allocated, u64 pooled, u64 other_reserved,
-                                           u64 count, u64 max_pages)
+/* Overflow-safe ceiling check for `allocated + pooled + other_reserved + add <= max_pages`
+ * (allowing add == 0 when an allocation is covered entirely by reusable pooled pages). */
+static inline bool nv_rs_prepin_budget_used_fits(u64 allocated, u64 pooled, u64 other_reserved,
+                                                 u64 add, u64 max_pages)
 {
     u64 used;
 
-    if (!count || count > max_pages)
+    if (add > max_pages)
         return false;
     if (allocated > max_pages || pooled > max_pages - allocated)
         return false;
@@ -141,7 +142,15 @@ static inline bool nv_rs_prepin_ceiling_ok(u64 allocated, u64 pooled, u64 other_
     if (other_reserved > max_pages - used)
         return false;
     used += other_reserved;
-    return count <= max_pages - used;
+    return add <= max_pages - used;
+}
+
+/* Overflow-safe ceiling check for `allocated + pooled + other_reserved + count <= max_pages`. */
+static inline bool nv_rs_prepin_ceiling_ok(u64 allocated, u64 pooled, u64 other_reserved,
+                                           u64 count, u64 max_pages)
+{
+    return count && nv_rs_prepin_budget_used_fits(allocated, pooled, other_reserved, count,
+                                                  max_pages);
 }
 
 /* Reserves `count` pages atomically against `allocated + pooled + reserved <= max_pages`. */
@@ -152,6 +161,37 @@ static inline bool nv_rs_prepin_budget_try_reserve(struct nv_rs_prepin_budget *b
         return false;
     b->reserved += count;
     return true;
+}
+
+/* Atomically reserves the net new pages (`count > reusable ? count - reusable : 0`) for an
+ * ordinary sysmem allocation against `allocated + pooled + reserved <= max_pages`. `reusable`
+ * is capped at `b->pooled`. On success writes `*out_reserved = net_new` and advances
+ * `b->reserved += net_new`. */
+static inline bool nv_rs_prepin_budget_try_reserve_alloc(struct nv_rs_prepin_budget *b, u64 count,
+                                                         u64 reusable, u64 max_pages,
+                                                         u64 *out_reserved)
+{
+    u64 eff_reusable;
+    u64 net_new;
+
+    if (!count || count > max_pages)
+        return false;
+    eff_reusable = reusable < b->pooled ? reusable : b->pooled;
+    net_new = count > eff_reusable ? count - eff_reusable : 0;
+    if (!nv_rs_prepin_budget_used_fits(b->allocated, b->pooled, b->reserved, net_new, max_pages))
+        return false;
+    b->reserved += net_new;
+    *out_reserved = net_new;
+    return true;
+}
+
+/* Atomically updates pooled pages to `new_pooled` and transfers `popped` pages into `reserved`
+ * when an allocation claims pooled pages so total `allocated + pooled + reserved` never dips. */
+static inline void nv_rs_prepin_budget_transfer_pool(struct nv_rs_prepin_budget *b,
+                                                     u64 new_pooled, u64 popped)
+{
+    b->pooled = new_pooled;
+    b->reserved += popped;
 }
 
 /* Releases an uncommitted reservation of `count` pages (saturating at 0). */
