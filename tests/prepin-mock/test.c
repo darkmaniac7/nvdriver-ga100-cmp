@@ -70,17 +70,22 @@ static void test_slot(void)
     /* Skipped: no pages, over the ceiling, no room beside what the driver holds. */
     mock_reset();
     memset(&slot, 0, sizeof(slot));
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 0, true, 0, MAX_PAGES));
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, MAX_PAGES + 1, true, 0, MAX_PAGES));
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES - 99, MAX_PAGES));
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES + 5, MAX_PAGES));
-    assert(!slot.record && mock_pin_calls == 0 && mock_allocs == 0);
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 0, true, MAX_PAGES));
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, MAX_PAGES + 1, true, MAX_PAGES));
+    mock_budget_allocated = MAX_PAGES - 99;
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES));
+    mock_budget_allocated = MAX_PAGES + 5;
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES));
+    assert(!slot.record && slot.reserved == 0 && mock_pin_calls == 0 && mock_allocs == 0);
     /* At the edge: exactly the room left. */
-    assert(nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES - 100, MAX_PAGES));
-    assert(slot.record && mock_pin_calls == 1 && slot.array_ns == 11 && slot.pin_ns == 22);
+    mock_budget_allocated = MAX_PAGES - 100;
+    assert(nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES));
+    assert(slot.record && slot.reserved == 100 && mock_budget_reserved == 100);
+    assert(mock_pin_calls == 1 && slot.array_ns == 11 && slot.pin_ns == 22);
     /* A full slot is not pinned again. */
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, 0, MAX_PAGES));
-    assert(mock_pin_calls == 1);
+    mock_budget_allocated = 0;
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 100, true, MAX_PAGES));
+    assert(mock_pin_calls == 1 && mock_budget_reserved == 100);
     /* Take: only the task that pinned, only exactly the range and write flag. */
     assert(!nv_rs_prepin_take(NULL, TASK_A, a, 100, true));
     assert(!nv_rs_prepin_take(&slot, TASK_B, a, 100, true));
@@ -89,29 +94,36 @@ static void test_slot(void)
     assert(!nv_rs_prepin_take(&slot, TASK_A, a, 101, true));
     assert(!nv_rs_prepin_take(&slot, TASK_A, a, 100, false));
     record = nv_rs_prepin_take(&slot, TASK_A, a, 100, true);
-    assert(record && !slot.record);
-    /* Taken once: neither a second take nor the release sees it. */
+    assert(record && !slot.record && slot.reserved == 0);
+    mock_budget_commit(100);
+    assert(mock_budget_reserved == 0 && mock_budget_allocated == 100);
+    /* Taken once: neither a second take nor the release sees it or double-unreserves. */
     assert(!nv_rs_prepin_take(&slot, TASK_A, a, 100, true));
     assert(!nv_rs_prepin_end(&slot));
-    assert(mock_unpin_calls == 0);
+    assert(mock_unpin_calls == 0 && mock_unreserve_calls == 0);
     nv_rs_prepin_unpin(record, record->count); /* the record path's release */
+    mock_budget_free_alloc(100);
     mock_assert_clean("slot take");
     mock_reset();
-    /* Release of a record nobody took: once. */
-    assert(nv_rs_prepin_begin(&slot, TASK_A, a, 7, false, 0, MAX_PAGES));
+    /* Release of a record nobody took: unpinned and unreserved once. */
+    assert(nv_rs_prepin_begin(&slot, TASK_A, a, 7, false, MAX_PAGES));
+    assert(mock_budget_reserved == 7);
     assert(nv_rs_prepin_end(&slot));
     assert(!nv_rs_prepin_end(&slot));
-    assert(mock_unpin_calls == 1);
+    assert(mock_unpin_calls == 1 && mock_unreserve_calls == 1);
     mock_assert_clean("slot end");
-    /* A failed or short pin leaves the slot empty with nothing pinned or allocated. */
+    /* A failed or short pin leaves the slot empty and releases its reservation once. */
+    mock_reset();
     mock_pin_fault = 1;
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 64, true, 0, MAX_PAGES));
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 64, true, MAX_PAGES));
+    assert(mock_reserve_ok == 1 && mock_unreserve_calls == 1 && mock_budget_reserved == 0);
     mock_pin_fault = 2;
-    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 64, true, 0, MAX_PAGES));
-    assert(!slot.record);
+    assert(!nv_rs_prepin_begin(&slot, TASK_A, a, 64, true, MAX_PAGES));
+    assert(mock_reserve_ok == 2 && mock_unreserve_calls == 2 && mock_budget_reserved == 0);
+    assert(!slot.record && slot.reserved == 0);
     assert(!nv_rs_prepin_end(&slot));
     mock_assert_clean("slot fault");
-    cases += 30;
+    cases += 36;
 }
 
 /* 3. the exits of the RM ioctl */
@@ -157,10 +169,13 @@ static int model_lock_user_pages(u64 address, u64 count, bool writable, bool cei
     if (model_pin_mode == 1)
         alloc = nv_rs_prepin_take(model_current, TASK_A, address, count, writable);
     if (!alloc) {
+        if (!nv_rs_prepin_reserve(count, MAX_PAGES))
+            return (int)NO_MEMORY;
         alloc = mock_record(address, count, writable);
         mock_pin_range(alloc->first, count, +1);
         model_lock_pins++;
     }
+    mock_budget_commit(count);
     alloc->user_pinned = true;
     *out = alloc;
     return 0;
@@ -179,7 +194,9 @@ static void model_execute(enum exit_point exit, u64 address, u64 count, bool wri
         return;
     if (exit == EXIT_RM_FAILS_AFTER) {
         /* alloc_os_descriptor: os.unlock_user_pages, the record's last put. */
-        nv_rs_prepin_unpin(record, record->count);
+        u64 rec_count = record->count;
+        nv_rs_prepin_unpin(record, rec_count);
+        mock_budget_free_alloc(rec_count);
         return;
     }
     model_live = record;
@@ -203,7 +220,7 @@ static int model_ioctl(enum exit_point exit, u64 address, u64 count, bool writab
     if (exit == EXIT_PREPARE_FINISH)
         goto copy_top;
     prepin_on = model_pin_mode == 1;
-    if (prepin_on && nv_rs_prepin_begin(&prepin, TASK_A, address, count, writable, 0, MAX_PAGES))
+    if (prepin_on && nv_rs_prepin_begin(&prepin, TASK_A, address, count, writable, MAX_PAGES))
         model_early_pins++;
     if (exit == EXIT_PARAMS_NOMEM || exit == EXIT_NESTED_NOMEM) {
         result = -12;
@@ -265,7 +282,9 @@ static void test_exits(void)
                     assert(mock_unpin_calls == 0 && model_live);
                 /* The object's free releases what lives. */
                 if (model_live) {
-                    nv_rs_prepin_unpin(model_live, model_live->count);
+                    u64 live_count = model_live->count;
+                    nv_rs_prepin_unpin(model_live, live_count);
+                    mock_budget_free_alloc(live_count);
                     model_live = NULL;
                 }
                 mock_assert_clean(exit_names[e]);
@@ -273,6 +292,77 @@ static void test_exits(void)
             }
         }
     }
+}
+
+/* 3b. atomic pin budget: concurrent cap enforcement, pooled-page accounting, commit transfer,
+ *     and single-release on error. */
+static void test_budget(void)
+{
+    struct nv_rs_prepin slot_a, slot_b, slot_c;
+    struct nv_rs_prepin_budget b = { 0, 0, 0 };
+    struct nv_rs_rmapi_alloc *rec_a;
+    u64 a0 = MOCK_BASE + 16 * 4096;
+    u64 a1 = MOCK_BASE + 700 * 4096;
+
+    /* Pure budget helper: pooled + allocated + reserved cap and overflow safety. */
+    b.allocated = 200;
+    b.pooled = 300;
+    assert(!nv_rs_prepin_budget_try_reserve(&b, 501, MAX_PAGES));
+    assert(b.reserved == 0);
+    assert(nv_rs_prepin_budget_try_reserve(&b, 500, MAX_PAGES));
+    assert(b.reserved == 500);
+    assert(!nv_rs_prepin_budget_try_reserve(&b, 1, MAX_PAGES));
+    /* Atomic commit transfers reserved -> allocated without changing total used. */
+    nv_rs_prepin_budget_commit(&b, 500);
+    assert(b.reserved == 0 && b.allocated == 700 && b.pooled == 300);
+    assert(!nv_rs_prepin_budget_try_reserve(&b, 1, MAX_PAGES));
+    /* Overflow safety on extreme counts. */
+    assert(!nv_rs_prepin_budget_try_reserve(&b, ~0ULL, MAX_PAGES));
+    assert(!nv_rs_prepin_ceiling_ok(MAX_PAGES, 1, 0, 1, MAX_PAGES));
+    assert(!nv_rs_prepin_ceiling_ok(0, MAX_PAGES, 1, 1, MAX_PAGES));
+
+    /* Concurrent pin_mode=1 callers before nv_rs_rmapi_lock: pooled + concurrent reservations
+     * prevent overshooting MAX_PAGES. */
+    mock_reset();
+    memset(&slot_a, 0, sizeof(slot_a));
+    memset(&slot_b, 0, sizeof(slot_b));
+    memset(&slot_c, 0, sizeof(slot_c));
+    mock_budget_allocated = 100;
+    mock_budget_pooled = 200; /* 700 pages of headroom left */
+    assert(nv_rs_prepin_begin(&slot_a, TASK_A, a0, 450, true, MAX_PAGES));
+    assert(mock_budget_reserved == 450);
+    /* Concurrent caller B asking 300 must be denied (100 + 200 + 450 + 300 > 1000). */
+    assert(!nv_rs_prepin_begin(&slot_b, TASK_B, a1, 300, true, MAX_PAGES));
+    assert(!slot_b.record && slot_b.reserved == 0 && mock_budget_reserved == 450);
+    /* Caller B asking 250 fits exactly (100 + 200 + 450 + 250 == 1000). */
+    assert(nv_rs_prepin_begin(&slot_b, TASK_B, a1, 250, true, MAX_PAGES));
+    assert(mock_budget_reserved == 700);
+    /* Caller C asking even 1 page is blocked. */
+    assert(!nv_rs_prepin_begin(&slot_c, TASK_A, a0, 1, true, MAX_PAGES));
+    /* Caller A takes and commits -> allocated=550, pooled=200, reserved=250 (still 1000 total). */
+    rec_a = nv_rs_prepin_take(&slot_a, TASK_A, a0, 450, true);
+    assert(rec_a && !slot_a.record && slot_a.reserved == 0);
+    mock_budget_commit(450);
+    assert(mock_budget_allocated == 550 && mock_budget_reserved == 250);
+    /* Caller A's out: label must NOT release B's reservation or double-release A's. */
+    assert(!nv_rs_prepin_end(&slot_a));
+    assert(mock_budget_reserved == 250);
+    /* Caller B exits unused -> releases B's 250 pages exactly once. */
+    assert(nv_rs_prepin_end(&slot_b));
+    assert(!nv_rs_prepin_end(&slot_b));
+    assert(mock_budget_reserved == 0);
+    /* Now 250 pages are free again, and a faulted pin releases its reservation once. */
+    mock_pin_fault = 2;
+    assert(!nv_rs_prepin_begin(&slot_c, TASK_B, a1, 250, true, MAX_PAGES));
+    assert(mock_budget_reserved == 0 && !slot_c.record && slot_c.reserved == 0);
+    mock_pin_fault = 0;
+    /* Clean up A's committed record. */
+    nv_rs_prepin_unpin(rec_a, 450);
+    mock_budget_free_alloc(450);
+    mock_budget_allocated = 0;
+    mock_budget_pooled = 0;
+    mock_assert_clean("concurrent budget");
+    cases += 30;
 }
 
 /* 4. the order in rmapi_node.c */
@@ -407,13 +497,16 @@ static void test_source(const char *path)
         fail("one take");
     take = at(s, e, "nv_rs_prepin_take(slot, current, address, count, writable);", "the take");
     ceiling = at(s, e,
-                 "        if (nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - "
-                 "count)\n            return NV_RS_STATUS_NO_MEMORY;\n    }\n",
+                 "            if (!nv_rs_prepin_ceiling_ok(nv_rs_rmapi_alloc_total, pool, "
+                 "other_reserved, count,\n                                         max_pages))\n"
+                 "                return NV_RS_STATUS_NO_MEMORY;\n        }\n",
                  "the ceiling checks");
     if (!(ceiling < take))
         fail("the take precedes the ceiling checks");
-    at(s, take, "    if (nv_rs_pin_mode_on()) {\n", "the take's guard");
-    at(take, e, "    if (!alloc) {\n", "the pin under the lock when nothing was taken");
+    at(s, take, "        if (nv_rs_pin_mode_on()) {\n", "the take's guard");
+    at(take, e, "        if (!alloc) {\n", "the pin under the lock when nothing was taken");
+    at(take, e, "nv_rs_prepin_reserve(count, max_pages)", "fallback atomic budget reserve");
+    at(take, e, "nv_rs_pin_budget_commit(count);", "atomic reservation commit transfer");
     free(source);
     cases += 25;
 }
@@ -423,6 +516,7 @@ int main(int argc, char **argv)
     test_gpu_access();
     test_slot();
     test_exits();
+    test_budget();
     test_source(argc > 1 ? argv[1] : "kernel-open/nvidia/rmapi_node.c");
     printf("prepin-mock: PASS %d cases\n", cases);
     return 0;

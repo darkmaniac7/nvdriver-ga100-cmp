@@ -31,6 +31,9 @@ struct nv_rs_rmapi_alloc {
  * lock land here alike. */
 static int mock_pins[MOCK_PAGES];
 static unsigned int mock_allocs, mock_frees, mock_pin_calls, mock_unpin_calls;
+static unsigned int mock_reserve_ok, mock_reserve_fail, mock_unreserve_calls, mock_commit_calls;
+/* Mocked page budget mirroring nv_rs_pin_budget in rmapi_node.c. */
+static u64 mock_budget_allocated, mock_budget_pooled, mock_budget_reserved;
 /* Next nv_rs_prepin_pin: 0 pins all, 1 fails the array allocation, 2 pins short (the kernel
  * hook then unpins what it got and returns NULL). */
 static int mock_pin_fault;
@@ -39,6 +42,8 @@ static void mock_reset(void)
 {
     memset(mock_pins, 0, sizeof(mock_pins));
     mock_allocs = mock_frees = mock_pin_calls = mock_unpin_calls = 0;
+    mock_reserve_ok = mock_reserve_fail = mock_unreserve_calls = mock_commit_calls = 0;
+    mock_budget_allocated = mock_budget_pooled = mock_budget_reserved = 0;
     mock_pin_fault = 0;
 }
 
@@ -75,6 +80,16 @@ static void mock_assert_clean(const char *what)
         fprintf(stderr, "%s: %u records allocated, %u freed\n", what, mock_allocs, mock_frees);
         abort();
     }
+    if (mock_budget_reserved != 0) {
+        fprintf(stderr, "%s: %llu reserved pages leaked\n", what,
+                (unsigned long long)mock_budget_reserved);
+        abort();
+    }
+    if (mock_unreserve_calls + mock_commit_calls != mock_reserve_ok) {
+        fprintf(stderr, "%s: reserve=%u commit=%u unreserve=%u mismatch\n", what, mock_reserve_ok,
+                mock_commit_calls, mock_unreserve_calls);
+        abort();
+    }
 }
 
 static struct nv_rs_rmapi_alloc *mock_record(u64 address, u64 count, bool writable)
@@ -96,6 +111,54 @@ static void mock_free_record(struct nv_rs_rmapi_alloc *alloc)
 }
 
 /* The hooks rmapi_prepin.h declares; their kernel forms are in rmapi_node.c. */
+static bool nv_rs_prepin_reserve(u64 count, u64 max_pages)
+{
+    u64 used;
+
+    if (!count || count > max_pages) {
+        mock_reserve_fail++;
+        return false;
+    }
+    if (mock_budget_allocated > max_pages || mock_budget_pooled > max_pages - mock_budget_allocated) {
+        mock_reserve_fail++;
+        return false;
+    }
+    used = mock_budget_allocated + mock_budget_pooled;
+    if (mock_budget_reserved > max_pages - used) {
+        mock_reserve_fail++;
+        return false;
+    }
+    used += mock_budget_reserved;
+    if (count > max_pages - used) {
+        mock_reserve_fail++;
+        return false;
+    }
+    mock_budget_reserved += count;
+    mock_reserve_ok++;
+    return true;
+}
+
+static void nv_rs_prepin_unreserve(u64 count)
+{
+    assert(mock_budget_reserved >= count);
+    mock_budget_reserved -= count;
+    mock_unreserve_calls++;
+}
+
+static void mock_budget_commit(u64 count)
+{
+    assert(mock_budget_reserved >= count);
+    mock_budget_reserved -= count;
+    mock_budget_allocated += count;
+    mock_commit_calls++;
+}
+
+static void mock_budget_free_alloc(u64 count)
+{
+    assert(mock_budget_allocated >= count);
+    mock_budget_allocated -= count;
+}
+
 static struct nv_rs_rmapi_alloc *nv_rs_prepin_pin(u64 address, u64 count, bool writable,
                                                   u64 *array_ns, u64 *pin_ns)
 {

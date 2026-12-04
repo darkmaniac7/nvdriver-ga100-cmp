@@ -11,7 +11,19 @@ typedef uint64_t u64;
 
 #include "../../kernel-open/nvidia/rmapi_prepin.h"
 
-/* The header's hooks; the rule under test calls neither. */
+/* The header's hooks; the rule under test calls none of them. */
+static bool nv_rs_prepin_reserve(u64 count, u64 max_pages)
+{
+    (void)count;
+    (void)max_pages;
+    return false;
+}
+
+static void nv_rs_prepin_unreserve(u64 count)
+{
+    (void)count;
+}
+
 static struct nv_rs_rmapi_alloc *nv_rs_prepin_pin(u64 address, u64 count, bool writable,
                                                   u64 *array_ns, u64 *pin_ns)
 {
@@ -38,7 +50,7 @@ bool nv_rs_fixture_prepin_plan(u32 command, bool control_node, const u8 *top, si
     if (!top) {
         struct nv_rs_prepin slot = { 0 };
 
-        (void)nv_rs_prepin_begin(&slot, NULL, 0, 0, false, 0, 0);
+        (void)nv_rs_prepin_begin(&slot, NULL, 0, 0, false, 0);
         (void)nv_rs_prepin_end(&slot);
         return false;
     }

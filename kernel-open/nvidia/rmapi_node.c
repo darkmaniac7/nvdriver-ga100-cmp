@@ -513,6 +513,79 @@ static u64 nv_rs_rmapi_alloc_token;
 static u64 nv_rs_rmapi_alloc_total;
 /* Pages of nv_rs_rmapi_alloc_total that are pinned user memory (class 0x71). */
 static u64 nv_rs_rmapi_user_pinned_total;
+/* Leaf spinlock guarding nv_rs_pin_budget (never sleep or acquire any other lock inside). */
+static DEFINE_SPINLOCK(nv_rs_pin_budget_lock);
+static struct nv_rs_prepin_budget nv_rs_pin_budget;
+
+static bool nv_rs_prepin_reserve(u64 count, u64 max_pages)
+{
+    unsigned long flags;
+    bool ok;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    ok = nv_rs_prepin_budget_try_reserve(&nv_rs_pin_budget, count, max_pages);
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+    return ok;
+}
+
+static void nv_rs_prepin_unreserve(u64 count)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    nv_rs_prepin_budget_release(&nv_rs_pin_budget, count);
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+}
+
+static void nv_rs_pin_budget_commit(u64 count)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    nv_rs_prepin_budget_commit(&nv_rs_pin_budget, count);
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+}
+
+static void nv_rs_pin_budget_add_alloc(u64 count)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    nv_rs_pin_budget.allocated += count;
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+}
+
+static void nv_rs_pin_budget_sub_alloc(u64 count)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    if (nv_rs_pin_budget.allocated >= count)
+        nv_rs_pin_budget.allocated -= count;
+    else
+        nv_rs_pin_budget.allocated = 0;
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+}
+
+static void nv_rs_pin_budget_sync_pool(u64 pooled)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    nv_rs_pin_budget.pooled = pooled;
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+}
+
+static u64 nv_rs_pin_budget_reserved(void)
+{
+    unsigned long flags;
+    u64 reserved;
+
+    spin_lock_irqsave(&nv_rs_pin_budget_lock, flags);
+    reserved = nv_rs_pin_budget.reserved;
+    spin_unlock_irqrestore(&nv_rs_pin_budget_lock, flags);
+    return reserved;
+}
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
@@ -741,8 +814,7 @@ static noinline void nv_rs_prepin_ioctl_begin(struct nv_rs_prepin *slot, u32 com
 
     if (!nv_rs_prepin_plan(command, control_node, top, size, &address, &count, &writable))
         return;
-    nv_rs_prepin_begin(slot, current, address, count, writable,
-                       READ_ONCE(nv_rs_rmapi_alloc_total), nv_rs_rmapi_total_max_pages());
+    nv_rs_prepin_begin(slot, current, address, count, writable, nv_rs_rmapi_total_max_pages());
 }
 
 /* pin_mode=1, at the ioctl's out: label: an early pin nobody took is released. */
@@ -1028,6 +1100,7 @@ static u64 nv_rs_sysmem_pool_pop_batch(struct page **pages, u64 count, u64 *clea
         nv_rs_sysmem_pool_pages--;
         pages[have++] = page;
     }
+    nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
     if (clear_ns)
         t0 = ktime_get_ns();
@@ -1051,6 +1124,7 @@ static u64 nv_rs_sysmem_wc_pool_pop_batch(struct page **pages, u64 count, u64 *c
         nv_rs_sysmem_wc_pool_pages--;
         pages[have++] = page;
     }
+    nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
     if (clear_ns)
         t0 = ktime_get_ns();
@@ -1148,6 +1222,7 @@ static void nv_rs_sysmem_pool_push_capped(struct page **pages, u64 usable, u64 c
         mutex_lock(&nv_rs_sysmem_pool_lock);
         list_splice(&batch, &nv_rs_sysmem_pool);
         nv_rs_sysmem_pool_pages += (unsigned long)pooled;
+        nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
         mutex_unlock(&nv_rs_sysmem_pool_lock);
     }
     if (rel)
@@ -1188,6 +1263,7 @@ static void nv_rs_sysmem_wc_pool_push_capped(struct page **pages, u64 count, u64
         mutex_lock(&nv_rs_sysmem_pool_lock);
         list_splice(&batch, &nv_rs_sysmem_wc_pool);
         nv_rs_sysmem_wc_pool_pages += (unsigned long)pooled;
+        nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
         mutex_unlock(&nv_rs_sysmem_pool_lock);
     }
     if (rel) {
@@ -1236,6 +1312,7 @@ static void nv_rs_rmapi_trim_page_pools_ordered(unsigned long retain_pages, bool
             break;
         }
     }
+    nv_rs_pin_budget_sync_pool((u64)nv_rs_sysmem_pool_pages + (u64)nv_rs_sysmem_wc_pool_pages);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
 
     list_for_each_entry_safe(page, tmp, &reclaim_wb, lru) {
@@ -1423,6 +1500,7 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         }
     }
     nv_rs_rmapi_alloc_total -= alloc->count;
+    nv_rs_pin_budget_sub_alloc(alloc->count);
     if (alloc->user_pinned)
         nv_rs_rmapi_user_pinned_total -= alloc->count;
     kvfree(alloc);
@@ -1485,59 +1563,87 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     /* Pages retained in the sysmem pool are still held by the driver and a pin cannot
      * reuse them, so they count in the held total. If an active pool pushes us past the
      * combined ceiling and trimming is allowed (retain_mb >= 0), reclaim the pool first. */
-    pool = nv_rs_sysmem_pool_total_pages();
-    if (count > nv_rs_rmapi_total_max_pages())
-        return NV_RS_STATUS_NO_MEMORY;
-    if (nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - count) {
-        if (pool > 0 && READ_ONCE(system_memory_pool_retain_mb) >= 0 &&
-            nv_rs_rmapi_alloc_total <= nv_rs_rmapi_total_max_pages() - count) {
-            nv_rs_rmapi_trim_page_pools(0);
-            pool = nv_rs_sysmem_pool_total_pages();
-        }
-        if (nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - count)
-            return NV_RS_STATUS_NO_MEMORY;
-    }
-    /* pin_mode=1: the checks above ran under the lock as always; only now does the RM call
-     * take the ioctl's early pin, and only of exactly this range (rmapi_prepin.h). */
-    alloc = NULL;
-    if (nv_rs_pin_mode_on()) {
-        struct nv_rs_prepin *slot = nv_rs_prepin_current;
+    {
+        struct nv_rs_prepin *slot = nv_rs_pin_mode_on() ? nv_rs_prepin_current : NULL;
+        u64 self_reserved =
+            nv_rs_prepin_matches(slot, current, address, count, writable) ? slot->reserved : 0;
+        u64 max_pages = nv_rs_rmapi_total_max_pages();
+        u64 total_reserved = nv_rs_pin_budget_reserved();
+        u64 other_reserved = total_reserved >= self_reserved ? total_reserved - self_reserved : 0;
 
-        alloc = nv_rs_prepin_take(slot, current, address, count, writable);
-        if (alloc && timed) {
-            note.array_ns = slot->array_ns;
-            note.pin_ns = slot->pin_ns;
-            note.calls = 1;
-            note.early = true;
-        }
-    }
-    if (!alloc) {
-        if (timed)
-            t0 = ktime_get_ns();
-        alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
-        if (!alloc)
+        pool = nv_rs_sysmem_pool_total_pages();
+        if (count > max_pages)
             return NV_RS_STATUS_NO_MEMORY;
-        if (timed)
-            t1 = ktime_get_ns();
-
-        while (pinned < count) {
-            u64 remain = count - pinned;
-            int chunk = remain > 1024 ? 1024 : (int)remain;
-            int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                          chunk, gup_flags, &alloc->pages[pinned]);
-            if (got <= 0) {
-                if (pinned > 0)
-                    unpin_user_pages(alloc->pages, pinned);
-                kvfree(alloc);
-                return NV_RS_STATUS_INVALID_ADDRESS;
+        if (!nv_rs_prepin_ceiling_ok(nv_rs_rmapi_alloc_total, pool, other_reserved, count,
+                                     max_pages)) {
+            if (pool > 0 && READ_ONCE(system_memory_pool_retain_mb) >= 0 &&
+                nv_rs_prepin_ceiling_ok(nv_rs_rmapi_alloc_total, 0, other_reserved, count,
+                                        max_pages)) {
+                nv_rs_rmapi_trim_page_pools(0);
+                pool = nv_rs_sysmem_pool_total_pages();
+                total_reserved = nv_rs_pin_budget_reserved();
+                other_reserved =
+                    total_reserved >= self_reserved ? total_reserved - self_reserved : 0;
             }
-            pinned += (u64)got;
-            if (timed)
-                note.calls++;
+            if (!nv_rs_prepin_ceiling_ok(nv_rs_rmapi_alloc_total, pool, other_reserved, count,
+                                         max_pages))
+                return NV_RS_STATUS_NO_MEMORY;
         }
-        if (timed) {
-            note.array_ns = t1 - t0;
-            note.pin_ns = ktime_get_ns() - t1;
+        /* pin_mode=1: the ceiling checks above ran under the lock; only now does the RM call
+         * take the ioctl's early pin and its budget reservation (rmapi_prepin.h). */
+        alloc = NULL;
+        if (nv_rs_pin_mode_on()) {
+            alloc = nv_rs_prepin_take(slot, current, address, count, writable);
+            if (alloc && timed) {
+                note.array_ns = slot->array_ns;
+                note.pin_ns = slot->pin_ns;
+                note.calls = 1;
+                note.early = true;
+            }
+        }
+        if (!alloc) {
+            /* Reserve budget atomically before fallback pinning so concurrent pin_mode=1
+             * callers cannot overshoot max_pages while pin_user_pages_fast runs. */
+            if (!nv_rs_prepin_reserve(count, max_pages)) {
+                if (READ_ONCE(system_memory_pool_retain_mb) >= 0 &&
+                    nv_rs_sysmem_pool_total_pages() > 0) {
+                    nv_rs_rmapi_trim_page_pools(0);
+                    if (!nv_rs_prepin_reserve(count, max_pages))
+                        return NV_RS_STATUS_NO_MEMORY;
+                } else {
+                    return NV_RS_STATUS_NO_MEMORY;
+                }
+            }
+            if (timed)
+                t0 = ktime_get_ns();
+            alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+            if (!alloc) {
+                nv_rs_prepin_unreserve(count);
+                return NV_RS_STATUS_NO_MEMORY;
+            }
+            if (timed)
+                t1 = ktime_get_ns();
+
+            while (pinned < count) {
+                u64 remain = count - pinned;
+                int chunk = remain > 1024 ? 1024 : (int)remain;
+                int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
+                                              chunk, gup_flags, &alloc->pages[pinned]);
+                if (got <= 0) {
+                    if (pinned > 0)
+                        unpin_user_pages(alloc->pages, pinned);
+                    kvfree(alloc);
+                    nv_rs_prepin_unreserve(count);
+                    return NV_RS_STATUS_INVALID_ADDRESS;
+                }
+                pinned += (u64)got;
+                if (timed)
+                    note.calls++;
+            }
+            if (timed) {
+                note.array_ns = t1 - t0;
+                note.pin_ns = ktime_get_ns() - t1;
+            }
         }
     }
 
@@ -1551,6 +1657,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     alloc->user_pinned = true;
     alloc->writable = writable;
     nv_rs_rmapi_alloc_total += count;
+    nv_rs_pin_budget_commit(count);
     nv_rs_rmapi_user_pinned_total += count;
     nv_rs_rmapi_alloc_insert(alloc);
     *token = alloc->token;
@@ -1664,24 +1771,27 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
         return NV_RS_STATUS_NO_MEMORY;
     {
         bool want_numa = (node >= 0 && node < MAX_NUMNODES && node_online(node));
+        u64 reserved = nv_rs_pin_budget_reserved();
         wb_pool = READ_ONCE(nv_rs_sysmem_pool_pages);
         wc_pool = READ_ONCE(nv_rs_sysmem_wc_pool_pages);
         total_pool = wb_pool + wc_pool;
         /* F6: want_numa skips the NUMA-unaware pools, so treat the whole pool as non-reusable. */
         reusable = want_numa ? 0 : ((cache == 2) ? total_pool : wb_pool);
         non_reusable = total_pool - reusable;
-        projected = nv_rs_rmapi_alloc_total + non_reusable + (reusable > count ? reusable : count);
+        projected = nv_rs_rmapi_alloc_total + reserved + non_reusable +
+                    (reusable > count ? reusable : count);
         if (projected > nv_rs_rmapi_total_max_pages()) {
             if (total_pool > 0 && READ_ONCE(system_memory_pool_retain_mb) >= 0 &&
-                nv_rs_rmapi_alloc_total + count <= nv_rs_rmapi_total_max_pages()) {
+                nv_rs_rmapi_alloc_total + reserved + count <= nv_rs_rmapi_total_max_pages()) {
                 u64 keep = want_numa ? 0 : ((cache == 2) ? count : min_t(u64, wb_pool, count));
                 nv_rs_rmapi_trim_page_pools_ordered((unsigned long)keep, want_numa || cache != 2);
+                reserved = nv_rs_pin_budget_reserved();
                 wb_pool = READ_ONCE(nv_rs_sysmem_pool_pages);
                 wc_pool = READ_ONCE(nv_rs_sysmem_wc_pool_pages);
                 total_pool = wb_pool + wc_pool;
                 reusable = want_numa ? 0 : ((cache == 2) ? total_pool : wb_pool);
                 non_reusable = total_pool - reusable;
-                projected = nv_rs_rmapi_alloc_total + non_reusable +
+                projected = nv_rs_rmapi_alloc_total + reserved + non_reusable +
                             (reusable > count ? reusable : count);
             }
             if (projected > nv_rs_rmapi_total_max_pages())
@@ -1697,8 +1807,9 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
                           (nv_rs_gsp_vmm_ipc() && (want_numa || page == (2ULL << 20))))
                          ? 2U : 0U;
         if (nv_rs_sysmem_chunk_eligible(chunk_mode, cache, contiguous, count)) {
-            if (nv_rs_sysmem_chunk_budget_ok(nv_rs_rmapi_alloc_total, nv_rs_sysmem_pool_total_pages(),
-                                             count, nv_rs_rmapi_total_max_pages())) {
+            if (nv_rs_sysmem_chunk_budget_ok(nv_rs_rmapi_alloc_total + reserved,
+                                             nv_rs_sysmem_pool_total_pages(), count,
+                                             nv_rs_rmapi_total_max_pages())) {
                 bool chunk_failed;
 
                 if (timed)
@@ -1827,6 +1938,7 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
     alloc->users = 1;
     alloc->rm_freed = false;
     nv_rs_rmapi_alloc_total += count;
+    nv_rs_pin_budget_add_alloc(count);
     nv_rs_rmapi_alloc_insert(alloc);
     *token = alloc->token;
     /* All three hang on the flag of a record that was made. A request that failed after its

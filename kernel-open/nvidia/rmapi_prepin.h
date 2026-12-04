@@ -114,19 +114,82 @@ static inline bool nv_rs_prepin_plan(u32 command, bool control_node, const u8 *t
 
 struct nv_rs_rmapi_alloc;
 
+/*
+ * Shared page-budget state for pin_mode=1 early pins and lock-held pins/allocations.
+ * In rmapi_node.c all reads and mutations run under nv_rs_pin_budget_lock (a leaf spinlock);
+ * in tests/prepin-mock the host test drives the same helpers directly.
+ *
+ * Invariant: allocated + pooled + reserved <= max_pages for every accepted reservation.
+ */
+struct nv_rs_prepin_budget {
+    u64 allocated; /* live RM allocations + committed user pins (nv_rs_rmapi_alloc_total) */
+    u64 pooled;    /* pages currently retained in WB + WC sysmem pools */
+    u64 reserved;  /* in-flight early/fallback pin reservations not yet committed or released */
+};
+
+/* Overflow-safe ceiling check for `allocated + pooled + other_reserved + count <= max_pages`. */
+static inline bool nv_rs_prepin_ceiling_ok(u64 allocated, u64 pooled, u64 other_reserved,
+                                           u64 count, u64 max_pages)
+{
+    u64 used;
+
+    if (!count || count > max_pages)
+        return false;
+    if (allocated > max_pages || pooled > max_pages - allocated)
+        return false;
+    used = allocated + pooled;
+    if (other_reserved > max_pages - used)
+        return false;
+    used += other_reserved;
+    return count <= max_pages - used;
+}
+
+/* Reserves `count` pages atomically against `allocated + pooled + reserved <= max_pages`. */
+static inline bool nv_rs_prepin_budget_try_reserve(struct nv_rs_prepin_budget *b, u64 count,
+                                                   u64 max_pages)
+{
+    if (!nv_rs_prepin_ceiling_ok(b->allocated, b->pooled, b->reserved, count, max_pages))
+        return false;
+    b->reserved += count;
+    return true;
+}
+
+/* Releases an uncommitted reservation of `count` pages (saturating at 0). */
+static inline void nv_rs_prepin_budget_release(struct nv_rs_prepin_budget *b, u64 count)
+{
+    if (b->reserved >= count)
+        b->reserved -= count;
+    else
+        b->reserved = 0;
+}
+
+/* Atomically transfers `count` pages from `reserved` into `allocated` on commit. */
+static inline void nv_rs_prepin_budget_commit(struct nv_rs_prepin_budget *b, u64 count)
+{
+    nv_rs_prepin_budget_release(b, count);
+    b->allocated += count;
+}
+
 /* One RM ioctl's early pin (pin_mode=1), on the ioctl's stack. `record` is NULL when nothing
- * is pinned or once nv_rs_prepin_take or nv_rs_prepin_end took it. `array_ns` and `pin_ns`
- * are the times of the page array's allocation and of the pin (gsp_debug only, else 0). */
+ * is pinned or once nv_rs_prepin_take or nv_rs_prepin_end took it. `reserved` tracks the
+ * budget pages owned by this slot until transferred by nv_rs_prepin_take or released by
+ * nv_rs_prepin_end. `array_ns` and `pin_ns` are the times of the page array's allocation and
+ * of the pin (gsp_debug only, else 0). */
 struct nv_rs_prepin {
     struct nv_rs_rmapi_alloc *record;
     const void *task;
     u64 address;
     u64 count;
+    u64 reserved;
     u64 array_ns;
     u64 pin_ns;
     bool writable;
 };
 
+/* Atomically reserves `count` pages against allocated + pooled + reserved <= max_pages. */
+static bool nv_rs_prepin_reserve(u64 count, u64 max_pages);
+/* Releases an uncommitted reservation of `count` pages once. */
+static void nv_rs_prepin_unreserve(u64 count);
 /* Pins `count` pages from `address` into a new record (header cleared, page array filled by
  * the pin) and returns it, or returns NULL with nothing pinned and nothing allocated.
  * `*array_ns` and `*pin_ns` get the two times with gsp_debug. rmapi_node.c: kvmalloc, then
@@ -137,55 +200,78 @@ static struct nv_rs_rmapi_alloc *nv_rs_prepin_pin(u64 address, u64 count, bool w
  * device, so none is dirtied), then kvfree. */
 static void nv_rs_prepin_unpin(struct nv_rs_rmapi_alloc *record, u64 count);
 
-/* Pins the range in an empty slot unless the request cannot pass the page ceiling `max_pages`
- * with `held` pages already counted (nv_rs_rmapi_alloc_total, read without the lock: a stale
- * value only moves the pin under the lock). `task` is the caller (current). True when the
- * slot now holds pinned pages. */
+/* True when `slot` holds an early pin created by `task` for exactly `(address, count, writable)`. */
+static inline bool nv_rs_prepin_matches(const struct nv_rs_prepin *slot, const void *task,
+                                        u64 address, u64 count, bool writable)
+{
+    return slot && slot->record && slot->task == task && slot->address == address &&
+           slot->count == count && slot->writable == writable;
+}
+
+/* Atomically reserves `count` pages against the driver page ceiling `max_pages` (including live
+ * allocations, pooled pages, and concurrent in-flight reservations) BEFORE pinning the range in
+ * an empty slot. Releases the reservation once if the pin fails or returns short. `task` is the
+ * caller (current). True when the slot now holds pinned pages and their reservation. */
 static inline bool nv_rs_prepin_begin(struct nv_rs_prepin *slot, const void *task, u64 address,
-                                      u64 count, bool writable, u64 held, u64 max_pages)
+                                      u64 count, bool writable, u64 max_pages)
 {
     struct nv_rs_rmapi_alloc *record;
 
-    if (slot->record || !count || count > max_pages || held > max_pages - count)
+    if (slot->record || slot->reserved || !count || count > max_pages)
+        return false;
+    if (!nv_rs_prepin_reserve(count, max_pages))
         return false;
     slot->array_ns = 0;
     slot->pin_ns = 0;
     record = nv_rs_prepin_pin(address, count, writable, &slot->array_ns, &slot->pin_ns);
-    if (!record)
+    if (!record) {
+        nv_rs_prepin_unreserve(count);
         return false;
+    }
     slot->record = record;
     slot->task = task;
     slot->address = address;
     slot->count = count;
+    slot->reserved = count;
     slot->writable = writable;
     return true;
 }
 
 /* nv_rs_rmapi_os_lock_user_pages, under nv_rs_rmapi_lock and after its ceiling checks: the
  * pinned record when `slot` holds one that `task` pinned for exactly this range and write
- * flag (the slot is empty afterwards), else NULL (the caller pins as pin_mode=0). */
+ * flag (consuming both the record and its budget reservation so nv_rs_prepin_end will not
+ * release either), else NULL (the caller pins as pin_mode=0). */
 static inline struct nv_rs_rmapi_alloc *nv_rs_prepin_take(struct nv_rs_prepin *slot,
                                                           const void *task, u64 address,
                                                           u64 count, bool writable)
 {
-    struct nv_rs_rmapi_alloc *record = slot ? slot->record : NULL;
+    struct nv_rs_rmapi_alloc *record;
 
-    if (!record || slot->task != task || slot->address != address || slot->count != count ||
-        slot->writable != writable)
+    if (!nv_rs_prepin_matches(slot, task, address, count, writable))
         return NULL;
+    record = slot->record;
     slot->record = NULL;
+    slot->reserved = 0;
     return record;
 }
 
-/* The ioctl's out: label. Releases a record nobody took; true when it did. */
+/* The ioctl's out: label. Releases a record nobody took and its budget reservation once;
+ * true when a pinned record was released. */
 static inline bool nv_rs_prepin_end(struct nv_rs_prepin *slot)
 {
     struct nv_rs_rmapi_alloc *record = slot->record;
+    u64 reserved = slot->reserved;
 
-    if (!record)
-        return false;
     slot->record = NULL;
+    slot->reserved = 0;
+    if (!record) {
+        if (reserved)
+            nv_rs_prepin_unreserve(reserved);
+        return false;
+    }
     nv_rs_prepin_unpin(record, slot->count);
+    if (reserved)
+        nv_rs_prepin_unreserve(reserved);
     return true;
 }
 
