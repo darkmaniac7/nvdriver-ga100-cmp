@@ -1409,6 +1409,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.server
                 .control(caller, request, params, &self.gpus, &mut NoObjects, writes)
         } else {
+            // compute_policy_local: SET_COMPUTE_POLICY_CONFIG runs in CPU-RM, so stock's
+            // PRIVILEGED rule (flags 0x107, `control.c:686-697`) holds here too, also when no
+            // GSP-RM session put the call through the ioctl-boundary check.
+            if request.cmd == crate::rmapi::gsp_route::CMD_GPU_SET_COMPUTE_POLICY
+                && !caller.admin
+                && self
+                    .classes
+                    .find(request.client, request.object)
+                    .and_then(|entry| self.gpus.facts(entry.gpu_id))
+                    .is_some_and(|facts| facts.is_gsp_rm() && facts.props.compute_policy_local)
+            {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,

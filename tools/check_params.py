@@ -6,7 +6,7 @@ Usage:
   python3 tools/check_params.py <params.txt from ko_params.py>
 
 Accepts either a compiled .ko ELF64 module directly or a pre-extracted ko_params.py text dump.
-Verifies all 74 compiled parameters (type, default value, and sysfs permission), rejects any
+Verifies all 75 compiled parameters (type, default value, and sysfs permission), rejects any
 unpinned parameter, verifies absent parameters stay absent, and prints
 PARAMS_VERDICT=PASS|FAIL params=<N>.
 """
@@ -150,6 +150,7 @@ EXPECT = [
     ("gsp_vas_replay", "bool", "N", "0444", "VRAM scrub and VA replay defaults"),
     ("rc_notifier_cpu_write", "uint", "2 (0x2)", "0444", "CPU RC notifier write mode (0/1/2, 2 = auto)"),
     ("cpu_rm_fast_ctrl", "bool", "Y", "0444", "existing"),
+    ("compute_policy_local", "bool", "N", "0444", "opt-in CPU-RM per-GPU compute policy"),
     ("gsp_replayable_faults", "bool", "N", "0444", "GSP replayable fault controls"),
     ("gsp_replay_report_fatal", "bool", "N", "0444", "GSP replayable fault controls"),
     ("gsp_replay_cancel_form", "uint", "0 (0x0)", "0444", "GSP replayable fault controls"),
@@ -220,7 +221,7 @@ ABSENT = [
     ("gsp_seq_legacy_poll", "seqpoll diagnostics not merged"),
 ]
 
-EXPECTED_TOTAL_PARAMS = 74
+EXPECTED_TOTAL_PARAMS = 75
 
 
 def main():

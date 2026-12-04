@@ -2109,6 +2109,10 @@ pub const fn is_cpu_rm_control(client: u32, object: u32, cmd: u32) -> bool {
 /// - `cpuClkId >> 4 != 1` (`PROCESSOR_CPU` or invalid): handle locally in CPU-RM.
 /// `NV2080_CTRL_CMD_GPU_COMPUTE_POLICY` (CPU-RM local).
 pub const CMD_GPU_COMPUTE_POLICY: u32 = 0x2080_0195;
+/// `NV2080_CTRL_CMD_GPU_SET_COMPUTE_POLICY_CONFIG` (8 bytes: `config.type@0`,
+/// `config.data.timeslice@4`). Stock runs it in CPU-RM (flags 0x107: PRIVILEGED, no
+/// ROUTE_TO_PHYSICAL); here it goes to GSP-RM unless `compute_policy_local=1`.
+pub const CMD_GPU_SET_COMPUTE_POLICY: u32 = 0x2080_0194;
 /// `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (CPU-RM local).
 pub const CMD_GPU_GET_ENGINE_CLASSLIST: u32 = 0x2080_0124;
 /// `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_CONTROL` (CPU-RM refcount control, 1 byte).
@@ -2172,6 +2176,22 @@ pub fn is_cpu_rm_control_with_params(client: u32, object: u32, cmd: u32, params:
         return params.is_empty() || (params[0] >> 4) != 1;
     }
     false
+}
+
+/// [`is_cpu_rm_control_with_params`] under the `compute_policy_local` module parameter: when
+/// it is set, `NV2080_CTRL_CMD_GPU_SET_COMPUTE_POLICY_CONFIG` (`0x2080_0194`) also stays in
+/// CPU-RM beside GET (`0x2080_0195`), so the timeslice an administrator sets is the one GET
+/// answers and CUDA reads. Off (the default), the answer is `is_cpu_rm_control_with_params`'s.
+#[inline]
+pub fn is_cpu_rm_control_with_policy(
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+    compute_policy_local: bool,
+) -> bool {
+    (compute_policy_local && cmd == CMD_GPU_SET_COMPUTE_POLICY)
+        || is_cpu_rm_control_with_params(client, object, cmd, params)
 }
 
 /// Static per-architecture class lists for `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (`0x2080_0124`).
@@ -8648,6 +8668,41 @@ mod tests {
         assert_eq!(check(&disable_channels_params(1, &[(0, 0)])), denied);
     }
 
+    /// `compute_policy_local` changes one routing answer and no other. Every command
+    /// of the 580 and 615 tables, with the client-object form, an empty block and both timer
+    /// clock ids: off, the route is `is_cpu_rm_control_with_params`' own; on, only `0x2080_0194`
+    /// moves (GSP-RM to CPU-RM), in the kernel route and in ControlNode's GSP-RM list alike.
+    #[test]
+    fn compute_policy_local_moves_only_set_compute_policy() {
+        use crate::rmapi::gpu::is_gsp_cpu_rm_local_control_with_policy as control_node_local;
+        use crate::rmapi::{control_table, control_table_615};
+        const SET: u32 = CMD_GPU_SET_COMPUTE_POLICY;
+        let mut cmds = std::vec::Vec::new();
+        cmds.extend(control_table::METHODS.iter().map(|m| m.id));
+        cmds.extend(control_table_615::CONTROLS_615.iter().map(|e| e.id));
+        cmds.extend([SET, CMD_GPU_COMPUTE_POLICY, 0x2080_3d55, 0]);
+        let mut moved = 0;
+        for &cmd in &cmds {
+            for params in [&[][..], &[0x14u8; 8][..], &[0x02u8; 264][..]] {
+                for (client, object) in [(1u32, 2u32), (5, 5)] {
+                    let base = is_cpu_rm_control_with_params(client, object, cmd, params);
+                    let off = is_cpu_rm_control_with_policy(client, object, cmd, params, false);
+                    let on = is_cpu_rm_control_with_policy(client, object, cmd, params, true);
+                    assert_eq!(off, base, "cmd 0x{cmd:x}");
+                    assert_eq!(on, base || cmd == SET, "cmd 0x{cmd:x}");
+                    moved += usize::from(on != base);
+                }
+            }
+            let off = control_node_local(cmd, false);
+            let on = control_node_local(cmd, true);
+            assert_eq!(on, off || cmd == SET, "cmd 0x{cmd:x}");
+        }
+        // SET is in the 580 table, the 615 table and the extra list: 3 x 3 blocks x 1 object
+        // form (the client-object form is CPU-RM local anyway).
+        assert_eq!(moved, 9);
+        assert!(!control_node_local(SET, false));
+    }
+
     #[test]
     fn stage_a_p0_routing_v2_translators_classlist_and_fb_allocator() {
         // P0-10: 0xc561 register window is never mirrored to GSP-RM.
@@ -8672,6 +8727,21 @@ mod tests {
                 is_cpu_rm_control_with_params(1, 2, cmd, &[]),
                 "cmd 0x{cmd:x} must stay in CPU-RM"
             );
+        }
+
+        // compute_policy_local=1: SET_COMPUTE_POLICY_CONFIG joins GET in both
+        // CPU-local lists, the kernel route and ControlNode's GSP-RM list. Off (the default),
+        // neither list holds SET, which goes to GSP-RM as before; GET is local either way.
+        use crate::rmapi::gpu::is_gsp_cpu_rm_local_control_with_policy as control_node_local;
+        const SET: u32 = CMD_GPU_SET_COMPUTE_POLICY;
+        const GET: u32 = CMD_GPU_COMPUTE_POLICY;
+        assert!(!is_cpu_rm_control_with_params(1, 2, SET, &[0; 8]));
+        for local in [false, true] {
+            let routed_local = is_cpu_rm_control_with_policy(1, 2, SET, &[0; 8], local);
+            assert_eq!(routed_local, local);
+            assert_eq!(control_node_local(SET, local), local);
+            assert!(is_cpu_rm_control_with_policy(1, 2, GET, &[0; 260], local));
+            assert!(control_node_local(GET, local));
         }
 
         // P0-6(a): 0x2080_0124 engine classlist (count query + list fill).

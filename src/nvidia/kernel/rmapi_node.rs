@@ -1358,6 +1358,8 @@ static mut GSP_CTRL_CACHE: *mut nv_rs_core::rmapi::gsp_ctrl_cache::GspCtrlCache 
 extern "C" {
     fn nv_rs_gsp_ctrl_cache_enabled() -> bool;
     fn nv_rs_cpu_rm_fast_ctrl_enabled() -> bool;
+    /// `compute_policy_local` (rmapi_node.c, 0444, default off).
+    fn nv_rs_compute_policy_local_enabled() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
     fn nv_rs_clock_store_free(buffer: *mut core::ffi::c_void) -> i32;
 }
@@ -8905,6 +8907,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 bar2: gpu.bar2,
                 bar2_size: gpu.bar2_size,
             });
+            // The parameter is 0444: what the GPU is added with holds for its lifetime.
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                facts.props.compute_policy_local = nv_rs_compute_policy_local_enabled();
+            }
             facts
         }),
         opens: 0,
@@ -15774,7 +15781,15 @@ unsafe fn gsp_exec_control(
             }
         }
     }
-    if gsp_route::is_cpu_rm_control_with_params(h_client, h_object, cmd, params) {
+    // The parameter is read only for SET_COMPUTE_POLICY_CONFIG: every other control routes
+    // with no extra call.
+    if gsp_route::is_cpu_rm_control_with_policy(
+        h_client,
+        h_object,
+        cmd,
+        params,
+        cmd == gsp_route::CMD_GPU_SET_COMPUTE_POLICY && nv_rs_compute_policy_local_enabled(),
+    ) {
         return None;
     }
     let (gpu_id, obj_class) = routes
@@ -22776,6 +22791,13 @@ mod two_session_gr_tests {
     extern "C" fn nv_rs_cpu_rm_fast_ctrl_enabled() -> bool {
         MOCK_FAST_CTRL.load(Ordering::Relaxed)
     }
+    /// What `nv_rs_compute_policy_local_enabled` reports (off, the module default, unless a
+    /// test turns it on).
+    pub(super) static MOCK_COMPUTE_POLICY_LOCAL: AtomicBool = AtomicBool::new(false);
+    #[no_mangle]
+    extern "C" fn nv_rs_compute_policy_local_enabled() -> bool {
+        MOCK_COMPUTE_POLICY_LOCAL.load(Ordering::Relaxed)
+    }
     pub(super) static MOCK_VRAM_SCRUB: AtomicBool = AtomicBool::new(false);
     pub(super) static RC_ERROR_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
     #[no_mangle]
@@ -23378,6 +23400,105 @@ mod two_session_gr_tests {
             assert_eq!(rc, None);
 
             routes.clear_all();
+            crate::gsp_bringup::test_deactivate_dummy_session(gpu_gsp);
+        }
+    }
+
+    /// `compute_policy_local` moves SET_COMPUTE_POLICY_CONFIG (`0x2080_0194`) from
+    /// GSP-RM to CPU-RM only when it is on, and the ioctl-boundary PRIVILEGED rule refuses a
+    /// non-admin SET first either way; GET (`0x2080_0195`) stays in CPU-RM for every caller;
+    /// `nv_rs_rmapi_gpu_add` copies the parameter into the GPU's facts.
+    #[test]
+    fn compute_policy_local_routes_set_after_the_privilege_rule_and_reaches_gpu_facts() {
+        use nv_rs_core::rmapi::{gsp_route, status};
+        let _lock = crate::test_lock::lock();
+        let mut node_box = Box::new(Node::new());
+        let node_ptr: *mut Node = &mut *node_box;
+        let gpu_gsp = 0x5493u32;
+        let owner = 0x9393u64;
+        let caller = |admin: bool| Caller {
+            owner,
+            pid: 9393,
+            admin,
+            nice: false,
+            gpu_access: 0xffff_ffff,
+            pinned: false,
+        };
+        let policy = &super::two_session_gr_tests::MOCK_COMPUTE_POLICY_LOCAL;
+
+        unsafe {
+            let mut top_root = [0u8; 0x20];
+            top_root[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+            top_root[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top_root[24..28].copy_from_slice(&4u32.to_le_bytes());
+            let mut root_params = [0u8; 4];
+            let mut writes = UserWrites::default();
+            let call_alloc = Call { caller: caller(false), escape: 0x2b, control_node: true };
+            assert_eq!(
+                (&mut *node_ptr).execute(&call_alloc, &mut top_root, &mut root_params, &mut writes),
+                0
+            );
+            assert_eq!(u32::from_le_bytes(top_root[0x1c..0x20].try_into().unwrap()), 0);
+            let h_client = u32::from_le_bytes(top_root[8..12].try_into().unwrap());
+            let h_sub = 0x5b00_5493u32;
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+            routes.clear_all();
+            assert!(routes.track_object(h_client, h_sub, gpu_gsp, 0x2080));
+            crate::gsp_bringup::test_activate_dummy_session(gpu_gsp);
+
+            let run = |cmd: u32, admin: bool, params: &mut [u8]| -> (Option<i32>, u32) {
+                let mut top = [0u8; 0x20];
+                top[0..4].copy_from_slice(&h_client.to_le_bytes());
+                top[4..8].copy_from_slice(&h_sub.to_le_bytes());
+                top[8..12].copy_from_slice(&cmd.to_le_bytes());
+                top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+                let call = Call { caller: caller(admin), escape: 0x2a, control_node: true };
+                let rc = gsp_exec_control(
+                    &mut *node_ptr,
+                    &call,
+                    &mut *ptr::addr_of_mut!(GSP_ROUTES),
+                    &mut top,
+                    params,
+                    &mut [],
+                );
+                (rc, u32::from_le_bytes(top[28..32].try_into().unwrap()))
+            };
+            let mut set = [0u8; 8];
+            set[4..8].copy_from_slice(&1u32.to_le_bytes()); // TIMESLICE, SHORT
+            let mut get = [0u8; 260];
+            for local in [false, true] {
+                policy.store(local, Ordering::Relaxed);
+                // Non-admin SET: stock's PRIVILEGED rule first, whatever the route.
+                assert_eq!(
+                    run(gsp_route::CMD_GPU_SET_COMPUTE_POLICY, false, &mut set),
+                    (Some(0), status::INSUFFICIENT_PERMISSIONS.0)
+                );
+                // Admin SET: off, the GSP-RM path answers it (the dummy session cannot forward,
+                // so with a failure status of its own); on, CPU-RM (None: ControlNode answers).
+                let (rc, st) = run(gsp_route::CMD_GPU_SET_COMPUTE_POLICY, true, &mut set);
+                if local {
+                    assert_eq!(rc, None);
+                } else {
+                    assert_eq!(rc, Some(0));
+                    assert_ne!(st, status::OK.0);
+                }
+                // GET: CPU-RM either way, for any caller.
+                for admin in [false, true] {
+                    assert_eq!(run(gsp_route::CMD_GPU_COMPUTE_POLICY, admin, &mut get).0, None);
+                }
+            }
+
+            // nv_rs_rmapi_gpu_add: the GPU keeps the parameter it was added with.
+            policy.store(true, Ordering::Relaxed);
+            assert!(nv_rs_rmapi_gpu_add(node_ptr, &test_rmapi_gpu(0x42)) >= 0);
+            policy.store(false, Ordering::Relaxed);
+            assert!(nv_rs_rmapi_gpu_add(node_ptr, &test_rmapi_gpu(0x43)) >= 0);
+            let props = |gpu_id: u32| (*node_ptr).gpus.facts(gpu_id).unwrap().props;
+            assert!(props(0x4200).compute_policy_local);
+            assert!(!props(0x4300).compute_policy_local);
+            assert_eq!((props(0x4200).compute_timeslice, props(0x4300).compute_timeslice), (0, 0));
+
+            (&mut *ptr::addr_of_mut!(GSP_ROUTES)).clear_all();
             crate::gsp_bringup::test_deactivate_dummy_session(gpu_gsp);
         }
     }

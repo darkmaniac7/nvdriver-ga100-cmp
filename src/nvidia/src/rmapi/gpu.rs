@@ -2561,6 +2561,14 @@ pub struct GpuProps {
     pub byte_1e38: bool,
     /// Per-device CUDA limit refcount (`0x801909` `_nv022243rm` `device+0x198`).
     pub cuda_limit_refs: u32,
+    /// The `compute_policy_local` module parameter as this GPU was added with it: on a GSP-RM
+    /// GPU, `0x2080_0194` SET_COMPUTE_POLICY_CONFIG then runs here with stock's validation
+    /// (`compute_policy_set`) instead of on GSP-RM, and `0x2080_0195` answers the value kept.
+    pub compute_policy_local: bool,
+    /// The GPU's timeslice compute policy, stock's `GPU_COMPUTE_POLICY_INFO.timeslice` in its
+    /// GPU database (`gpu_db.c:135`: DEFAULT (0) when the GPU is registered). Only a
+    /// `compute_policy_local` SET writes it, with a value below TIMESLICE_MAX (4).
+    pub compute_timeslice: u8,
     /// `perf+0x881c8`: active clocking / power-mizer boost refcount (`0x2080a005`/`0x2080a006`).
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
@@ -2608,6 +2616,8 @@ impl GpuProps {
             sw_state_persistence: false,
             byte_1e38: false,
             cuda_limit_refs: 0,
+            compute_policy_local: false,
+            compute_timeslice: 0,
             perf_boost_count: 0,
             resource_locks: [0; 3],
             rc_clean_err_hist: [0; 2],
@@ -2810,6 +2820,34 @@ fn clear(params: &mut [u8]) {
     }
 }
 
+/// `NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE` (`ctrl2080gpu.h:3714`), the only policy type.
+pub const COMPUTE_POLICY_TIMESLICE: u32 = 0;
+/// `NV2080_CTRL_CMD_GPU_COMPUTE_TIMESLICE_MAX` (`ctrl2080gpu.h:3727`): DEFAULT 0, SHORT 1,
+/// MEDIUM 2 and LONG 3 are the values a SET may store.
+pub const COMPUTE_TIMESLICE_MAX: u32 = 4;
+
+/// `NV2080_CTRL_CMD_GPU_SET_COMPUTE_POLICY_CONFIG` (`0x2080_0194`, 8 bytes: `config.type@0`,
+/// `config.data.timeslice@4`) as stock `subdeviceCtrlCmdGpuSetComputePolicyConfig_IMPL`
+/// (`subdevice_ctrl_gpu_kernel.c:2717-2765`) answers on a GPU whose HAL sets
+/// `bComputePolicyTimesliceSupported` (every Turing and later GSP-RM part, `g_gpu_nvoc.c:699`):
+/// a type other than TIMESLICE, or a timeslice of TIMESLICE_MAX or more, is INVALID_ARGUMENT
+/// and nothing is stored; otherwise the value becomes the GPU's (`gpudbSetGpuComputePolicyConfig`).
+/// The PRIVILEGED rule (flags 0x107) is applied before the handler runs.
+pub fn compute_policy_set(params: &[u8], timeslice: &mut u8) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 0) != COMPUTE_POLICY_TIMESLICE {
+        return status::INVALID_ARGUMENT;
+    }
+    let value = get(params, 4);
+    if value >= COMPUTE_TIMESLICE_MAX {
+        return status::INVALID_ARGUMENT;
+    }
+    *timeslice = value as u8;
+    status::OK
+}
+
 /// Returns `true` for CPU-RM-owned device/subdevice/memory controls that must execute locally
 /// in `ControlNode` on Turing+ GSP-RM GPUs (keeping Volta-only engine emulation paths gated).
 const fn is_gsp_cpu_rm_local_control(cmd: u32) -> bool {
@@ -2855,6 +2893,15 @@ const fn is_gsp_cpu_rm_local_control(cmd: u32) -> bool {
         cmd >> 16,
         CLASS_USER_SHARED_DATA | CLASS_P2P | vaspace::CLASS_THIRD_PARTY_P2P
     )
+}
+
+/// [`is_gsp_cpu_rm_local_control`] under the GPU's `compute_policy_local`: when set,
+/// `0x2080_0194` SET_COMPUTE_POLICY_CONFIG is CPU-RM local too (`compute_policy_set`).
+pub(crate) const fn is_gsp_cpu_rm_local_control_with_policy(
+    cmd: u32,
+    compute_policy_local: bool,
+) -> bool {
+    (compute_policy_local && cmd == ctrl_ext3::CMD_GPU_0194) || is_gsp_cpu_rm_local_control(cmd)
 }
 
 /// Handles CPU-RM-owned controls on GSP-RM GPUs whose behavior differs from the GV100
@@ -5538,7 +5585,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::INVALID_STATE;
         };
         if !gpu.is_gv100() {
-            if !gpu.is_gsp_rm() || !is_gsp_cpu_rm_local_control(method.id) {
+            if !gpu.is_gsp_rm()
+                || !is_gsp_cpu_rm_local_control_with_policy(
+                    method.id,
+                    gpu.props.compute_policy_local,
+                )
+            {
                 // Non-GV100 GPUs only execute CPU-RM-owned controls locally; Volta software
                 // engine emulation paths remain strictly GV100-only.
                 return status::NOT_SUPPORTED;
@@ -5763,7 +5815,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_COMPUTE_POLICY => {
                 clear(params);
                 put(params, 0, 1);
+                if gpu.props.compute_policy_local {
+                    // numConfigs@0 = 1, configList[0].type@4 = TIMESLICE (0),
+                    // configList[0].data.timeslice@8 = the value kept (stock's GET loop).
+                    put(params, 8, u32::from(gpu.props.compute_timeslice));
+                }
                 status::OK
+            }
+            // 0x20800194 with compute_policy_local on a GSP-RM GPU. GV100, and every GPU when
+            // the parameter is off, keep ctrl_ext3's answer below.
+            ctrl_ext3::CMD_GPU_0194 if gpu.is_gsp_rm() && gpu.props.compute_policy_local => {
+                compute_policy_set(params, &mut gpu.props.compute_timeslice)
             }
             // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
             CMD_PERF_SET_CUDA_LIMIT => {

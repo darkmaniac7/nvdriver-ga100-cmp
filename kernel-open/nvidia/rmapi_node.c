@@ -2130,6 +2130,24 @@ bool nv_rs_cpu_rm_fast_ctrl_enabled(void)
     return cpu_rm_fast_ctrl;
 }
 
+/* NV2080_CTRL_CMD_GPU_SET_COMPUTE_POLICY_CONFIG (0x20800194) in CPU-RM, as stock runs it:
+ * administrators only, type TIMESLICE with DEFAULT/SHORT/MEDIUM/LONG (0-3), the value kept per
+ * GPU and answered by GET (0x20800195), which CUDA reads for its channel-group timeslices
+ * (nvidia-smi compute-policy --set-timeslice). Off: SET goes to GSP-RM and GET answers
+ * DEFAULT, as before. */
+static bool compute_policy_local = false;
+module_param(compute_policy_local, bool, 0444);
+MODULE_PARM_DESC(compute_policy_local,
+                 "Keep the GPU timeslice compute policy (0x20800194 SET, 0x20800195 GET) "
+                 "in CPU-RM, per GPU, as stock does, so CUDA reads what nvidia-smi "
+                 "compute-policy set (default: off)");
+
+bool nv_rs_compute_policy_local_enabled(void);
+bool nv_rs_compute_policy_local_enabled(void)
+{
+    return compute_policy_local;
+}
+
 /* Zero used VRAM before it is handed out again, the same process included, and at GSP
  * session end (rmapi_node.rs fb_alloc_handout / fb_session_end_begin); stock scrubs every
  * free with the copy engine. Off only to attribute cost in A/B runs: freed VRAM then reaches

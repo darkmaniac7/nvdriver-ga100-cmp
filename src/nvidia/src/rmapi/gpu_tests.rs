@@ -3663,3 +3663,267 @@ fn status_code_escape_tracks_sticky_adapter_state() {
     let (dev_rc, dev_top) = escape_call(&mut node, &dev_call, &req, &mut Vec::new());
     assert_eq!((dev_rc, word(&dev_top, 8)), (-22, 0xdddd_dddd));
 }
+
+/// A GA100 (GSP-RM) GPU at PCI bus `bus` with minor `minor`, added with the
+/// `compute_policy_local` module parameter set to `local`.
+fn ga100_policy_gpu(minor: u32, bus: u8, local: bool) -> Gpu {
+    let mut gpu = v100(minor);
+    gpu.card.pci_info.bus = bus;
+    gpu.card.gpu_id = u32::from(bus) << 8;
+    let facts = gpu.facts.as_mut().unwrap();
+    facts.boot0 = 0x1700_00a1; // GA100 (GSP-RM)
+    facts.props.compute_policy_local = local;
+    assert!(facts.is_gsp_rm());
+    gpu
+}
+
+fn policy_caller(admin: bool) -> Caller {
+    Caller {
+        owner: 1,
+        pid: 42,
+        admin,
+        nice: false,
+        gpu_access: u32::MAX,
+        pinned: false,
+    }
+}
+
+/// A node with `gpus` opened in order, a root client, and per GPU index `i` device
+/// `0x8001 + i` (deviceId `i`) with subdevice `0x2080_0001 + i`. Returns the node and client.
+fn policy_node(gpus: &[Gpu]) -> (Box<Node>, u32) {
+    let mut node = Box::new(Node::new());
+    for (minor, gpu) in gpus.iter().enumerate() {
+        node.gpus.add(*gpu).unwrap();
+        node.gpu_open(minor as u32).unwrap();
+    }
+    let mut os = crate::rmapi::memory::NoOs;
+    let caller = policy_caller(true);
+    let alloc_call = crate::rmapi::node::Call {
+        caller,
+        escape: 0x2b,
+        control_node: true,
+    };
+    let mut writes = UserWrites::default();
+    let mut top = [0u8; 0x20];
+    top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+    assert_eq!(
+        node.execute_with(&mut os, &alloc_call, &mut top, &mut [], &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 28), 0);
+    let cli = word(&top, 8);
+    for index in 0..gpus.len() as u32 {
+        let mut dtop = [0u8; 0x20];
+        dtop[0..4].copy_from_slice(&cli.to_le_bytes());
+        dtop[4..8].copy_from_slice(&cli.to_le_bytes());
+        dtop[8..12].copy_from_slice(&(0x8001 + index).to_le_bytes());
+        dtop[12..16].copy_from_slice(&0x0080u32.to_le_bytes());
+        dtop[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut dpar = [0u8; 56];
+        dpar[0..4].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(
+            node.execute_with(&mut os, &alloc_call, &mut dtop, &mut dpar, &mut writes),
+            0
+        );
+        assert_eq!(word(&dtop, 28), 0, "device {index}");
+        let mut stop = [0u8; 0x20];
+        stop[0..4].copy_from_slice(&cli.to_le_bytes());
+        stop[4..8].copy_from_slice(&(0x8001 + index).to_le_bytes());
+        stop[8..12].copy_from_slice(&(0x2080_0001 + index).to_le_bytes());
+        stop[12..16].copy_from_slice(&0x2080u32.to_le_bytes());
+        stop[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut spar = [0u8; 4];
+        assert_eq!(
+            node.execute_with(&mut os, &alloc_call, &mut stop, &mut spar, &mut writes),
+            0
+        );
+        assert_eq!(word(&stop, 28), 0, "subdevice {index}");
+    }
+    (node, cli)
+}
+
+/// One control on subdevice `0x2080_0001 + gpu`; returns its NV status.
+fn policy_ctrl(
+    node: &mut Node,
+    cli: u32,
+    gpu: u32,
+    admin: bool,
+    cmd: u32,
+    params: &mut [u8],
+) -> u32 {
+    let mut os = crate::rmapi::memory::NoOs;
+    let mut writes = UserWrites::default();
+    let call = crate::rmapi::node::Call {
+        caller: policy_caller(admin),
+        escape: 0x2a,
+        control_node: true,
+    };
+    let mut top = [0u8; 0x20];
+    top[0..4].copy_from_slice(&cli.to_le_bytes());
+    top[4..8].copy_from_slice(&(0x2080_0001 + gpu).to_le_bytes());
+    top[8..12].copy_from_slice(&cmd.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    assert_eq!(
+        node.execute_with(&mut os, &call, &mut top, params, &mut writes),
+        0
+    );
+    word(&top, 28)
+}
+
+/// SET_COMPUTE_POLICY_CONFIG (`0x2080_0194`, 8 B): `config.type@0`, `config.data.timeslice@4`.
+fn policy_set(node: &mut Node, cli: u32, gpu: u32, admin: bool, kind: u32, value: u32) -> u32 {
+    let mut params = [0u8; 8];
+    params[0..4].copy_from_slice(&kind.to_le_bytes());
+    params[4..8].copy_from_slice(&value.to_le_bytes());
+    policy_ctrl(node, cli, gpu, admin, 0x2080_0194, &mut params)
+}
+
+/// GET_COMPUTE_POLICY_CONFIG (`0x2080_0195`, 260 B) into a block the caller filled with 0xa5.
+fn policy_get(node: &mut Node, cli: u32, gpu: u32, admin: bool) -> (u32, [u8; 260]) {
+    let mut params = [0xa5u8; 260];
+    let st = policy_ctrl(node, cli, gpu, admin, 0x2080_0195, &mut params);
+    (st, params)
+}
+
+/// The 260-byte GET reply for `timeslice`: numConfigs@0 = 1, configList[0].type@4 = TIMESLICE
+/// (0), configList[0].data.timeslice@8 = `timeslice`, every other byte 0. With timeslice 0 it is
+/// byte for byte the default stub reply.
+fn policy_reply(timeslice: u32) -> [u8; 260] {
+    let mut reply = [0u8; 260];
+    reply[0..4].copy_from_slice(&1u32.to_le_bytes());
+    reply[8..12].copy_from_slice(&timeslice.to_le_bytes());
+    reply
+}
+
+#[test]
+fn ga100_compute_policy_local_set_get_validation_privilege_and_per_gpu_storage() {
+    let (mut node, cli) = policy_node(&[
+        ga100_policy_gpu(0, 0xb3, true),
+        ga100_policy_gpu(1, 0xb4, true),
+    ]);
+    let node = &mut *node;
+    // DEFAULT before any SET, for any caller.
+    assert_eq!(policy_get(node, cli, 0, false), (0, policy_reply(0)));
+    // SET 1 (SHORT), then GET returns 1 in stock's layout: 260 B, numConfigs@0, type@4,
+    // timeslice@8.
+    assert_eq!(policy_set(node, cli, 0, true, 0, 1), 0);
+    let (st, reply) = policy_get(node, cli, 0, true);
+    assert_eq!(st, 0);
+    assert_eq!(reply.len(), 260);
+    assert_eq!(
+        (word(&reply, 0), word(&reply, 4), word(&reply, 8)),
+        (1, 0, 1)
+    );
+    assert_eq!(reply, policy_reply(1));
+    // Per-GPU storage: the second GPU is still DEFAULT.
+    assert_eq!(policy_get(node, cli, 1, true), (0, policy_reply(0)));
+    // Stock validation: timeslice TIMESLICE_MAX (4) or above, or a type other than TIMESLICE,
+    // is INVALID_ARGUMENT and nothing is stored.
+    for (kind, value) in [(0, 4), (0, 5), (0, u32::MAX), (1, 1), (1, 0), (u32::MAX, 2)] {
+        assert_eq!(
+            policy_set(node, cli, 0, true, kind, value),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(policy_get(node, cli, 0, true), (0, policy_reply(1)));
+    }
+    // A non-admin SET is denied as stock denies it (PRIVILEGED, flags 0x107) and stores
+    // nothing; a non-admin GET (NON_PRIVILEGED, 0x10b) answers.
+    for value in 0..4 {
+        assert_eq!(
+            policy_set(node, cli, 0, false, 0, value),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+    }
+    assert_eq!(policy_get(node, cli, 0, false), (0, policy_reply(1)));
+    // Every legal value round-trips; each GPU keeps its own.
+    for value in 0..4 {
+        assert_eq!(policy_set(node, cli, 0, true, 0, value), 0);
+        assert_eq!(policy_get(node, cli, 0, false), (0, policy_reply(value)));
+    }
+    assert_eq!(policy_set(node, cli, 1, true, 0, 2), 0);
+    assert_eq!(policy_get(node, cli, 1, false), (0, policy_reply(2)));
+    assert_eq!(policy_get(node, cli, 0, false), (0, policy_reply(3)));
+    assert_eq!(node.gpus.facts(0xb300).unwrap().props.compute_timeslice, 3);
+    assert_eq!(node.gpus.facts(0xb400).unwrap().props.compute_timeslice, 2);
+}
+
+#[test]
+fn ga100_compute_policy_local_off_keeps_default_answers() {
+    let (mut node, cli) = policy_node(&[ga100_policy_gpu(0, 0xb3, false)]);
+    let node = &mut *node;
+    // GET: the stub's bytes, admin or not.
+    for admin in [false, true] {
+        assert_eq!(policy_get(node, cli, 0, admin), (0, policy_reply(0)));
+    }
+    // With the parameter off the kernel sends SET to GSP-RM before ControlNode (gsp_route's
+    // compute_policy_local_moves_only_set_compute_policy). Should one reach ControlNode, its
+    // GSP-RM gate answers NOT_SUPPORTED by default, for every caller and value, and the
+    // stored value never moves.
+    for admin in [false, true] {
+        for (kind, value) in [(0, 0), (0, 1), (0, 4), (1, 1)] {
+            assert_eq!(
+                policy_set(node, cli, 0, admin, kind, value),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(policy_get(node, cli, 0, admin), (0, policy_reply(0)));
+        }
+    }
+    assert_eq!(node.gpus.facts(0xb300).unwrap().props.compute_timeslice, 0);
+    assert!(!node.gpus.facts(0xb300).unwrap().props.compute_policy_local);
+}
+
+#[test]
+fn gv100_compute_policy_answers_do_not_depend_on_compute_policy_local() {
+    // GV100 is not a GSP-RM GPU: its SET keeps ctrl_ext3's oracle answer (type 0 ->
+    // NOT_SUPPORTED, else INVALID_ARGUMENT) and GET the DEFAULT stub, parameter on or off.
+    for local in [false, true] {
+        let mut gpu = v100(0);
+        gpu.facts.as_mut().unwrap().props.compute_policy_local = local;
+        assert!(gpu.facts.unwrap().is_gv100());
+        let (mut node, cli) = policy_node(&[gpu]);
+        let node = &mut *node;
+        for admin in [false, true] {
+            assert_eq!(
+                policy_set(node, cli, 0, admin, 0, 1),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(
+                policy_set(node, cli, 0, admin, 1, 1),
+                status::INVALID_ARGUMENT.0
+            );
+            assert_eq!(policy_get(node, cli, 0, admin), (0, policy_reply(0)));
+        }
+    }
+}
+
+#[test]
+fn compute_policy_set_is_stock_validation() {
+    let mut kept = 3u8;
+    let block = |kind: u32, value: u32| {
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&kind.to_le_bytes());
+        params[4..8].copy_from_slice(&value.to_le_bytes());
+        params
+    };
+    assert_eq!(
+        compute_policy_set(&[0u8; 4], &mut kept),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(
+        compute_policy_set(&block(0, COMPUTE_TIMESLICE_MAX), &mut kept),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        compute_policy_set(&block(1, 0), &mut kept),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(kept, 3);
+    for value in 0..COMPUTE_TIMESLICE_MAX {
+        assert_eq!(
+            compute_policy_set(&block(COMPUTE_POLICY_TIMESLICE, value), &mut kept),
+            status::OK
+        );
+        assert_eq!(u32::from(kept), value);
+    }
+}
