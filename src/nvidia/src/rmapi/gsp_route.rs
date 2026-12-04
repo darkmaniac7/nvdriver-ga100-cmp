@@ -39,6 +39,8 @@ pub const MAX_GSP_CHANNELS: usize = 1024;
 pub const MAX_GSP_TSGS: usize = 512;
 /// Maximum GSP-tracked `0x90f1` VA spaces for UVM `SET_PAGE_DIRECTORY` / `UNSET_PAGE_DIRECTORY`.
 pub const MAX_GSP_VASPACES: usize = 128;
+/// Maximum GSP-tracked `0x2080` subdevice-to-device ancestry links.
+pub const MAX_GSP_SUBDEVICES: usize = 512;
 /// Maximum active BAR1 CPU mappings of GSP-owned `0x40` video memory objects.
 pub const MAX_GSP_BAR1_MAPS: usize = 1024;
 /// Maximum concurrent CPU-RM contiguous `0x40` VIDMEM allocations tracked per driver.
@@ -664,6 +666,9 @@ pub struct GspRouteTable {
     tsgs_hwm: usize,
     vaspaces: [GspVaSpaceMeta; MAX_GSP_VASPACES],
     vaspaces_hwm: usize,
+    /// `(h_client, h_subdevice, h_device, gpu_id)`; `h_client == 0` marks a free slot.
+    subdevices: [(u32, u32, u32, u32); MAX_GSP_SUBDEVICES],
+    subdevices_hwm: usize,
     bar1_maps: [GspBar1Mapping; MAX_GSP_BAR1_MAPS],
     bar1_maps_hwm: usize,
     /// Since-load peaks of the `*_hwm` marks ([`TableFill`]), in [`Self::fill`] order: clients,
@@ -687,6 +692,8 @@ impl GspRouteTable {
             tsgs_hwm: 0,
             vaspaces: [GspVaSpaceMeta::EMPTY; MAX_GSP_VASPACES],
             vaspaces_hwm: 0,
+            subdevices: [(0, 0, 0, 0); MAX_GSP_SUBDEVICES],
+            subdevices_hwm: 0,
             bar1_maps: [GspBar1Mapping::EMPTY; MAX_GSP_BAR1_MAPS],
             bar1_maps_hwm: 0,
             peaks: [0; GSP_ROUTE_FILL_TABLES],
@@ -751,10 +758,106 @@ impl GspRouteTable {
     }
 
     #[inline]
+    fn trim_subdevices_hwm(&mut self) {
+        while self.subdevices_hwm > 0 && self.subdevices[self.subdevices_hwm - 1].0 == 0 {
+            self.subdevices_hwm -= 1;
+        }
+    }
+
+    #[inline]
     fn trim_bar1_maps_hwm(&mut self) {
         while self.bar1_maps_hwm > 0 && self.bar1_maps[self.bar1_maps_hwm - 1].client == 0 {
             self.bar1_maps_hwm -= 1;
         }
+    }
+
+    /// Records exact `(client, subdevice) -> (device, gpu_id)` ancestry for `CLASS_SUBDEVICE`
+    /// handles so Device-free cleanup never misattributes a sibling Device's subdevice.
+    pub fn track_subdevice(
+        &mut self,
+        client: u32,
+        subdevice: u32,
+        device: u32,
+        gpu_id: u32,
+    ) -> bool {
+        if client == 0 || subdevice == 0 || device == 0 {
+            return false;
+        }
+        let mut free_slot: Option<usize> = None;
+        let mut i = 0usize;
+        while i < self.subdevices_hwm {
+            let s = self.subdevices[i];
+            if s.0 == client && s.1 == subdevice {
+                self.subdevices[i] = (client, subdevice, device, gpu_id);
+                return true;
+            }
+            if s.0 == 0 && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(slot) = free_slot {
+            self.subdevices[slot] = (client, subdevice, device, gpu_id);
+            return true;
+        }
+        if self.subdevices_hwm < MAX_GSP_SUBDEVICES {
+            self.subdevices[self.subdevices_hwm] = (client, subdevice, device, gpu_id);
+            self.subdevices_hwm += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Returns the exact parent `device` handle for `(client, subdevice)`, if tracked.
+    pub fn lookup_subdevice_device(&self, client: u32, subdevice: u32) -> Option<u32> {
+        if client == 0 || subdevice == 0 {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < self.subdevices_hwm {
+            let s = self.subdevices[i];
+            if s.0 == client && s.1 == subdevice {
+                return Some(s.2);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Removes all subdevice ancestry records parented directly under `(client, device)`.
+    pub fn remove_device_subdevices(&mut self, client: u32, device: u32) {
+        if client == 0 || device == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.subdevices_hwm {
+            let s = self.subdevices[i];
+            if s.0 == client && s.2 == device {
+                self.subdevices[i] = (0, 0, 0, 0);
+            }
+            i += 1;
+        }
+        self.trim_subdevices_hwm();
+    }
+
+    #[inline]
+    fn matches_device_parent<F: Fn(u32) -> Option<bool>>(
+        &self,
+        client: u32,
+        h_device: u32,
+        mem_parent: u32,
+        classify_parent: &F,
+    ) -> bool {
+        if mem_parent == h_device {
+            return true;
+        }
+        if mem_parent == 0 || mem_parent == client {
+            return false;
+        }
+        if let Some(parent_dev) = self.lookup_subdevice_device(client, mem_parent) {
+            return parent_dev == h_device;
+        }
+        classify_parent(mem_parent).unwrap_or(false)
     }
 
     pub fn is_client_mirrored(&self, gpu_id: u32, client: u32) -> bool {
@@ -1388,13 +1491,12 @@ impl GspRouteTable {
     }
 
     /// Non-destructively collects `(gpu_id, fb_offset)` for every `owns_vram_pin` VRAM handle of
-    /// `client` parented under `h_device` or a matching child `CLASS_SUBDEVICE`. Used when a
-    /// parent free fails on GSP-RM so quarantine warnings fire while cleanup records stay intact.
+    /// `client` parented under `h_device` or a confirmed child `CLASS_SUBDEVICE` (via exact
+    /// subdevice ancestry in `self.subdevices` or `classify_parent`; never wildcarded by GPU).
     pub fn collect_device_vram_pins<F: Fn(u32) -> Option<bool>>(
         &self,
         client: u32,
         h_device: u32,
-        dev_gpu_id: u32,
         classify_parent: F,
         out_pins: &mut [(u32, u64)],
     ) -> usize {
@@ -1405,21 +1507,11 @@ impl GspRouteTable {
         let mut i = 0usize;
         while i < self.memories_hwm && n < out_pins.len() {
             let m = self.memories[i];
-            let parent_matches = if m.h_device == h_device {
-                true
-            } else if m.h_device == 0 {
-                false
-            } else {
-                match classify_parent(m.h_device) {
-                    Some(is_child) => is_child,
-                    None => {
-                        dev_gpu_id != 0
-                            && self.lookup_object(client, m.h_device)
-                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
-                    }
-                }
-            };
-            if m.client == client && parent_matches && m.is_video && m.owns_vram_pin {
+            if m.client == client
+                && self.matches_device_parent(client, h_device, m.h_device, &classify_parent)
+                && m.is_video
+                && m.owns_vram_pin
+            {
                 out_pins[n] = (m.gpu_id, m.phys_or_token);
                 n += 1;
             }
@@ -1429,15 +1521,12 @@ impl GspRouteTable {
     }
 
     /// Removes every `owns_vram_pin` VRAM handle of `client` parented under `h_device` or a
-    /// matching child `CLASS_SUBDEVICE`. `classify_parent(parent)` returns `Some(true)` for a
-    /// confirmed child of `h_device`, `Some(false)` for a known non-child (preserving handles
-    /// under sibling devices on the same GPU), or `None` to fall back to matching any
-    /// `CLASS_SUBDEVICE` routed on `dev_gpu_id`.
+    /// confirmed child `CLASS_SUBDEVICE` (using exact subdevice ancestry in `self.subdevices` or
+    /// `classify_parent`, never wildcarding sibling Devices on the same GPU).
     pub fn remove_device_vram_pins<F: Fn(u32) -> Option<bool>>(
         &mut self,
         client: u32,
         h_device: u32,
-        dev_gpu_id: u32,
         classify_parent: F,
         out_pins: &mut [(u32, u64)],
         out_objs: &mut [u32],
@@ -1449,21 +1538,11 @@ impl GspRouteTable {
         let mut i = 0usize;
         while i < self.memories_hwm {
             let m = self.memories[i];
-            let parent_matches = if m.h_device == h_device {
-                true
-            } else if m.h_device == 0 {
-                false
-            } else {
-                match classify_parent(m.h_device) {
-                    Some(is_child) => is_child,
-                    None => {
-                        dev_gpu_id != 0
-                            && self.lookup_object(client, m.h_device)
-                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
-                    }
-                }
-            };
-            if m.client == client && parent_matches && m.is_video && m.owns_vram_pin {
+            if m.client == client
+                && self.matches_device_parent(client, h_device, m.h_device, &classify_parent)
+                && m.is_video
+                && m.owns_vram_pin
+            {
                 let obj = m.object;
                 if n < out_pins.len() && n < out_objs.len() {
                     out_pins[n] = (m.gpu_id, m.phys_or_token);
@@ -1486,15 +1565,14 @@ impl GspRouteTable {
     }
 
     /// Removes every route-only `owns_os_ref` host sysmem handle of `client` parented under
-    /// `h_device` (or a matching child `CLASS_SUBDEVICE`), invoking `on_removed(obj)` for each
-    /// removed handle so callers can drop RM share grants immediately and recording
-    /// `(gpu_id, token, gpu_cacheable)` into `out_sysmem` for post-flush page release.
-    /// Handles parented under the client root (`h_device == client`) are never matched.
+    /// `h_device` or a confirmed child `CLASS_SUBDEVICE` (exact ancestry only), invoking
+    /// `on_removed(obj)` for each removed handle so callers can drop RM share grants immediately
+    /// and recording `(gpu_id, token, gpu_cacheable)` into `out_sysmem` for post-flush page
+    /// release. Handles parented under the client root (`h_device == client`) are never matched.
     pub fn remove_device_dup_sysmem<F, G>(
         &mut self,
         client: u32,
         h_device: u32,
-        dev_gpu_id: u32,
         classify_parent: F,
         mut on_removed: G,
         out_sysmem: &mut [(u32, u64, bool)],
@@ -1510,20 +1588,8 @@ impl GspRouteTable {
         let mut i = 0usize;
         while i < self.memories_hwm {
             let m = self.memories[i];
-            let parent_matches = if m.h_device == h_device {
-                true
-            } else if m.h_device == 0 || m.h_device == client {
-                false
-            } else {
-                match classify_parent(m.h_device) {
-                    Some(is_child) => is_child,
-                    None => {
-                        dev_gpu_id != 0
-                            && self.lookup_object(client, m.h_device)
-                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
-                    }
-                }
-            };
+            let parent_matches =
+                self.matches_device_parent(client, h_device, m.h_device, &classify_parent);
             if m.client == client
                 && parent_matches
                 && !m.is_video
@@ -1908,6 +1974,13 @@ impl GspRouteTable {
             }
             v += 1;
         }
+        let mut s = 0;
+        while s < self.subdevices_hwm {
+            if self.subdevices[s].0 == client && self.subdevices[s].1 == object {
+                self.subdevices[s] = (0, 0, 0, 0);
+            }
+            s += 1;
+        }
         let mut b = 0;
         while b < self.bar1_maps_hwm {
             if self.bar1_maps[b].client == client && self.bar1_maps[b].memory == object {
@@ -1920,6 +1993,7 @@ impl GspRouteTable {
         self.trim_channels_hwm();
         self.trim_tsgs_hwm();
         self.trim_vaspaces_hwm();
+        self.trim_subdevices_hwm();
         self.trim_bar1_maps_hwm();
     }
 
@@ -2028,6 +2102,13 @@ impl GspRouteTable {
             }
             v += 1;
         }
+        let mut s = 0;
+        while s < self.subdevices_hwm {
+            if self.subdevices[s].0 == client {
+                self.subdevices[s] = (0, 0, 0, 0);
+            }
+            s += 1;
+        }
         let mut b = 0;
         while b < self.bar1_maps_hwm {
             if self.bar1_maps[b].client == client {
@@ -2041,6 +2122,7 @@ impl GspRouteTable {
         self.trim_channels_hwm();
         self.trim_tsgs_hwm();
         self.trim_vaspaces_hwm();
+        self.trim_subdevices_hwm();
         self.trim_bar1_maps_hwm();
     }
 
@@ -2087,6 +2169,13 @@ impl GspRouteTable {
             }
             v += 1;
         }
+        let mut s = 0;
+        while s < self.subdevices_hwm {
+            if self.subdevices[s].0 != 0 && self.subdevices[s].3 == gpu_id {
+                self.subdevices[s] = (0, 0, 0, 0);
+            }
+            s += 1;
+        }
         let mut b = 0;
         while b < self.bar1_maps_hwm {
             if self.bar1_maps[b].client != 0 && self.bar1_maps[b].gpu_id == gpu_id {
@@ -2100,6 +2189,7 @@ impl GspRouteTable {
         self.trim_channels_hwm();
         self.trim_tsgs_hwm();
         self.trim_vaspaces_hwm();
+        self.trim_subdevices_hwm();
         self.trim_bar1_maps_hwm();
     }
 
@@ -2135,6 +2225,11 @@ impl GspRouteTable {
             self.vaspaces[v] = core::hint::black_box(GspVaSpaceMeta::EMPTY);
             v += 1;
         }
+        let mut s = 0;
+        while s < self.subdevices_hwm {
+            self.subdevices[s] = core::hint::black_box((0, 0, 0, 0));
+            s += 1;
+        }
         let mut b = 0;
         while b < self.bar1_maps_hwm {
             self.bar1_maps[b] = core::hint::black_box(GspBar1Mapping::EMPTY);
@@ -2146,6 +2241,7 @@ impl GspRouteTable {
         self.channels_hwm = 0;
         self.tsgs_hwm = 0;
         self.vaspaces_hwm = 0;
+        self.subdevices_hwm = 0;
         self.bar1_maps_hwm = 0;
     }
 }

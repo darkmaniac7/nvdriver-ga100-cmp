@@ -14308,6 +14308,11 @@ unsafe fn gsp_track_alloc_post_ok(
             root_phys: 0,
         });
     }
+    if h_class == nv_rs_core::rmapi::gsp_route::CLASS_SUBDEVICE {
+        if !routes.track_subdevice(h_root, resolved_new, h_parent, gpu_id) {
+            return false;
+        }
+    }
     cpu_rm_fast_ctrl_note_descendant(
         routes,
         h_root,
@@ -16338,12 +16343,11 @@ unsafe fn gsp_exec_free(
             routes.collect_device_vram_pins(
                 h_root,
                 h_obj,
-                gpu_id,
                 |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
                 pin_buf,
             )
         } else {
-            routes.collect_device_vram_pins(h_root, h_obj, 0, |_| Some(false), pin_buf)
+            routes.collect_device_vram_pins(h_root, h_obj, |_| Some(false), pin_buf)
         };
         let mut p_idx = 0usize;
         while p_idx < dev_vram_pins {
@@ -16359,7 +16363,6 @@ unsafe fn gsp_exec_free(
         let pins = routes.remove_device_vram_pins(
             h_root,
             h_obj,
-            gpu_id,
             |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PINS),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PIN_OBJS),
@@ -16367,17 +16370,16 @@ unsafe fn gsp_exec_free(
         let dups = routes.remove_device_dup_sysmem(
             h_root,
             h_obj,
-            gpu_id,
             |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
             |obj| node.server.forget_object_shares(h_root, obj),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_DUP_SYSMEM),
         );
+        routes.remove_device_subdevices(h_root, h_obj);
         (pins, dups)
     } else if obj_class == gsp_route::CLASS_SUBDEVICE {
         let pins = routes.remove_device_vram_pins(
             h_root,
             h_obj,
-            0,
             |_| Some(false),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PINS),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PIN_OBJS),
@@ -16385,7 +16387,6 @@ unsafe fn gsp_exec_free(
         let dups = routes.remove_device_dup_sysmem(
             h_root,
             h_obj,
-            0,
             |_| Some(false),
             |obj| node.server.forget_object_shares(h_root, obj),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_DUP_SYSMEM),
@@ -17234,6 +17235,9 @@ unsafe fn gsp_try_execute(
                 .unwrap_or(status::INVALID_STATE);
             if gsp_st == nv_rs_abi::NvStatus::OK {
                 let mut tracked = routes.track_object(dst_client, resolved_dst, gpu_id, h_class);
+                if tracked && h_class == gsp_route::CLASS_SUBDEVICE {
+                    tracked = routes.track_subdevice(dst_client, resolved_dst, dst_parent, gpu_id);
+                }
                 if tracked {
                     if let Some(mut mem_meta) = routes.lookup_memory(src_client, src_obj) {
                         mem_meta.client = dst_client;
@@ -27642,6 +27646,7 @@ mod ga100_p2p_ipc_tests {
             let subdev1_b = 0x5c00_2081u32;
             let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
             assert!(routes.track_object(f.client_b, subdev1_b, GPU1, gsp_route::CLASS_SUBDEVICE));
+            assert!(routes.track_subdevice(f.client_b, subdev1_b, DEV1_B, GPU1));
 
             let h_src = 0x5c00_f401u32;
             let off = f.alloc_vram(
@@ -29272,6 +29277,122 @@ mod ga100_p2p_ipc_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn safety4_exact_device_ancestry_isolates_sibling_route_only_subdevices() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // Two sibling Devices on the SAME GPU1 (DEV1_B and dev1_b_sib) with route-only
+            // subdevices (NOT present in node.classes, so classify_parent returns None!).
+            let dev1_b_sib = 0x5c00_1e82u32;
+            let sub_a = 0x5c00_21a1u32;
+            let sub_b = 0x5c00_21b2u32;
+            let sub_unknown = 0x5c00_21c3u32;
+            assert!(routes.track_object(f.client_b, dev1_b_sib, GPU1, gsp_route::CLASS_DEVICE));
+            assert!(routes.track_object(f.client_b, sub_a, GPU1, gsp_route::CLASS_SUBDEVICE));
+            assert!(routes.track_subdevice(f.client_b, sub_a, DEV1_B, GPU1));
+            assert!(routes.track_object(f.client_b, sub_b, GPU1, gsp_route::CLASS_SUBDEVICE));
+            assert!(routes.track_subdevice(f.client_b, sub_b, dev1_b_sib, GPU1));
+            assert!(routes.track_object(f.client_b, sub_unknown, GPU1, gsp_route::CLASS_SUBDEVICE));
+            assert!(f.node.classes.find(f.client_b, sub_a).is_none());
+            assert!(f.node.classes.find(f.client_b, sub_b).is_none());
+
+            // Export VRAM from GPU0 and import under sub_a, sub_b, and sub_unknown.
+            let h_src = 0x5c00_f501u32;
+            let off = f.alloc_vram(
+                f.client_a, OWNER_A, h_src, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+            let mut p35 = [0u8; 24];
+            gsp_wr_u32(&mut p35, 0, 1);
+            gsp_wr_u32(&mut p35, 4, DEV0_A);
+            gsp_wr_u32(&mut p35, 12, h_src);
+            gsp_wr_u32(&mut p35, 16, 85);
+            assert_eq!(f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d05, &mut p35), Some(status::OK.0));
+
+            let (h_pin_a, h_pin_b, h_pin_u) = (0x5c00_f511u32, 0x5c00_f512u32, 0x5c00_f513u32);
+            for (parent, h) in [(sub_a, h_pin_a), (sub_b, h_pin_b), (sub_unknown, h_pin_u)] {
+                let mut p36 = [0u8; 20];
+                gsp_wr_u32(&mut p36, 0, 85);
+                gsp_wr_u32(&mut p36, 4, 1);
+                gsp_wr_u32(&mut p36, 12, parent);
+                gsp_wr_u32(&mut p36, 16, h);
+                assert_eq!(f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d06, &mut p36), Some(status::OK.0));
+                let pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                assert_eq!(f.node.server.share_resource(f.client_b, h, &pol), status::OK);
+            }
+
+            let (h_sys_a, tok_a) = (0x5c00_f521u32, 0xf521_0000u64);
+            let (h_sys_b, tok_b) = (0x5c00_f522u32, 0xf522_0000u64);
+            for (h, parent, tok) in [(h_sys_a, sub_a, tok_a), (h_sys_b, sub_b, tok_b)] {
+                assert!(routes.track_object(f.client_b, h, GPU1, 0x003e));
+                assert!(routes.track_memory(GspMemoryMeta {
+                    client: f.client_b,
+                    object: h,
+                    gpu_id: GPU1,
+                    class: 0x003e,
+                    is_video: false,
+                    gpu_cacheable: false,
+                    gsp_registered: false,
+                    pte_kind: 0,
+                    phys_or_token: tok,
+                    bar1_offset: 0,
+                    size: 0x1000,
+                    p2p_owner: 0,
+                    h_device: parent,
+                    os02_flags: 0,
+                    owns_os_ref: true,
+                    owns_vram_pin: false,
+                    read_only: false,
+                    is_vmm_import: true,
+                }));
+                let pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                assert_eq!(f.node.server.share_resource(f.client_b, h, &pol), status::OK);
+            }
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 4);
+
+            // 1. Freeing DEV1_B must ONLY drop sub_a's handles; sibling Device dev1_b_sib's sub_b
+            //    handles and unparented sub_unknown must NOT be misattributed!
+            super::tests::RELEASED.lock().unwrap().clear();
+            let mut top29 = [0u8; 0x10];
+            gsp_wr_u32(&mut top29, 0, f.client_b);
+            gsp_wr_u32(&mut top29, 4, f.client_b);
+            gsp_wr_u32(&mut top29, 8, DEV1_B);
+            let call29 = Call { caller: caller_for(OWNER_B, false), escape: 0x29, control_node: true };
+            assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+            assert!(routes.lookup_memory(f.client_b, h_pin_a).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_sys_a).is_none());
+            assert!(routes.lookup_subdevice_device(f.client_b, sub_a).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_pin_b).is_some());
+            assert!(routes.lookup_memory(f.client_b, h_sys_b).is_some());
+            assert!(routes.lookup_memory(f.client_b, h_pin_u).is_some());
+            assert_eq!(routes.lookup_subdevice_device(f.client_b, sub_b), Some(dev1_b_sib));
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 3);
+            {
+                let rel = super::tests::RELEASED.lock().unwrap();
+                assert_eq!(rel.iter().filter(|&&t| t == tok_a).count(), 1);
+                assert_eq!(rel.iter().filter(|&&t| t == tok_b).count(), 0);
+            }
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_pin_a, f.client_a));
+            assert!(f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_pin_b, f.client_a));
+
+            // 2. Freeing sibling dev1_b_sib drops sub_b's handles cleanly while sub_unknown stays.
+            super::tests::RELEASED.lock().unwrap().clear();
+            gsp_wr_u32(&mut top29, 8, dev1_b_sib);
+            assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+            assert!(routes.lookup_memory(f.client_b, h_pin_b).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_sys_b).is_none());
+            assert!(routes.lookup_subdevice_device(f.client_b, sub_b).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_pin_u).is_some());
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 2);
+            assert_eq!(
+                super::tests::RELEASED.lock().unwrap().iter().filter(|&&t| t == tok_b).count(),
+                1
+            );
         }
     }
 }
