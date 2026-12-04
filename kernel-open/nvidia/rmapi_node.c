@@ -1306,7 +1306,8 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
-u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
+u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, u32 protection,
+                             s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *out, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
@@ -3495,7 +3496,8 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
  * BAR1 physical offset to the caller. */
-u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
+u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, u32 protection,
+                             s32 descriptor, u64 *address)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -3530,7 +3532,7 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
             context->mapping.is_bar1 = true;
             context->mapping.io_phys = node->bar1 + aligned_off;
             context->mapping.io_bytes = aligned_len;
-            context->mapping.protection = 3;
+            context->mapping.protection = nv_rs_rmapi_bar1_normalize_prot(protection);
             context->mapping.caching = 2;
             /* Pages are inserted at fault time (vmf_insert_pfn_prot), which takes the
              * memory type from the PAT reservation: reserve write-combining for the
@@ -4210,7 +4212,10 @@ static vm_fault_t nv_rs_rmapi_io_fault(struct vm_fault *vmf)
     if (smp_load_acquire(&context->mapping.valid) && context->mapping.is_bar1 &&
         !context->mapping.revoked) {
         u64 max_pages = context->mapping.io_bytes >> PAGE_SHIFT;
-        if (vmf->pgoff < max_pages && vma->vm_pgoff < max_pages) {
+        if (!nv_rs_rmapi_bar1_prot_writable(context->mapping.protection) &&
+            (vmf->flags & FAULT_FLAG_WRITE)) {
+            ret = VM_FAULT_SIGSEGV;
+        } else if (vmf->pgoff < max_pages && vma->vm_pgoff < max_pages) {
             u64 vma_pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
             u64 num_pages = min_t(u64, vma_pages, max_pages - vma->vm_pgoff);
             unsigned long base_pfn =
@@ -4353,7 +4358,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         unsigned long size = vma->vm_end - vma->vm_start;
         if (!size || size > mapping->io_bytes)
             return -ERANGE;
-        if (!(mapping->protection & 2)) {
+        if (!nv_rs_rmapi_bar1_prot_writable(mapping->protection)) {
             nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }

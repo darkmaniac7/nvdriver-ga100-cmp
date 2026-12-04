@@ -16,4 +16,28 @@ static inline int nv_rs_rmapi_bar1_node_usable(int live, int removing, int prese
     return live || (removing && present);
 }
 
+/* Normalize NV_PROTECT_* (1 = RO, 2 = WO, 3 = RW) for BAR1 mappings; fail closed to RO (1). */
+static inline unsigned int nv_rs_rmapi_bar1_normalize_prot(unsigned int protection)
+{
+    unsigned int p = protection & 3U;
+
+    return p ? p : 1U;
+}
+
+/* True iff a BAR1/IO mapping protection mask allows writes (NV_PROTECT_* bit 1). */
+static inline int nv_rs_rmapi_bar1_prot_writable(unsigned int protection)
+{
+    return (protection & 2U) != 0U;
+}
+
+/* Strip write_mask (VM_WRITE | VM_MAYWRITE) from VMA flags when protection disallows writes. */
+static inline unsigned long nv_rs_rmapi_bar1_apply_vma_prot(unsigned int protection,
+                                                            unsigned long vm_flags,
+                                                            unsigned long write_mask)
+{
+    if (!nv_rs_rmapi_bar1_prot_writable(protection))
+        vm_flags &= ~write_mask;
+    return vm_flags;
+}
+
 #endif

@@ -1278,6 +1278,18 @@ pub trait OsMemory {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
+    /// Hardware: a CPU mapping of video memory through BAR1 with explicit `NV_PROTECT_*`
+    /// protection (`1` = read-only, `2` = write-only, `3` = read-write).
+    fn map_video_prot(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _protection: u32,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        self.map_video(gpu, offset, length, descriptor)
+    }
     /// Hardware: the end of such a mapping.
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// The video memory `[offset, offset + bytes)` of `gpu` (the offset `map_video` takes)

@@ -235,5 +235,25 @@ int main(void){
  CHECK(!nv_rs_pci_open(&ga,&lease)&&lease!=NULL&&!nv_rs_pci_boot_dead_err(lease));
  nv_rs_pci_mark_removed(lease);nv_rs_pci_put(lease);clean(&ga);
 
+ /* BAR1 mapping protection normalization and VMA read-only enforcement (rmapi_bar1_rule.h). */
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(0)==1);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(1)==1);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(2)==2);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(3)==3);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(0x100)==1);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(0x101)==1);
+ CHECK(nv_rs_rmapi_bar1_normalize_prot(0x103)==3);
+ CHECK(!nv_rs_rmapi_bar1_prot_writable(0));
+ CHECK(!nv_rs_rmapi_bar1_prot_writable(1));
+ CHECK(nv_rs_rmapi_bar1_prot_writable(2));
+ CHECK(nv_rs_rmapi_bar1_prot_writable(3));
+ {
+  const unsigned long fake_read=0x1UL,fake_write=0x2UL,fake_shared=0x8UL,fake_maywrite=0x20UL;
+  unsigned long base_flags=fake_read|fake_write|fake_shared|fake_maywrite;
+  unsigned long ro_flags=nv_rs_rmapi_bar1_apply_vma_prot(1,base_flags,fake_write|fake_maywrite);
+  unsigned long rw_flags=nv_rs_rmapi_bar1_apply_vma_prot(3,base_flags,fake_write|fake_maywrite);
+  CHECK((ro_flags&(fake_write|fake_maywrite))==0&&(ro_flags&(fake_read|fake_shared))==(fake_read|fake_shared));
+  CHECK(rw_flags==base_flags);
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

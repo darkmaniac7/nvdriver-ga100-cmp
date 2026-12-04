@@ -14850,10 +14850,15 @@ unsafe fn gsp_exec_map_memory(node: &mut Node, call: &Call, top: &mut [u8]) -> O
             return Some(0);
         }
     };
-    if meta.read_only && (flags & 3) == 2 {
-        gsp_wr_u32(top, 0x28, nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0);
-        return Some(0);
-    }
+    let prot = if meta.read_only {
+        if (flags & 3) == 2 {
+            gsp_wr_u32(top, 0x28, nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0);
+            return Some(0);
+        }
+        1
+    } else {
+        memory::map_protection(flags)
+    };
     if let Err(st) = memory::map_range(meta.size, req.offset, req.length) {
         gsp_wr_u32(top, 0x28, st.0);
         return Some(0);
@@ -14903,7 +14908,7 @@ unsafe fn gsp_exec_map_memory(node: &mut Node, call: &Call, top: &mut [u8]) -> O
         return Some(0);
     }
     let mut os = KernelOs;
-    match os.map_video(meta.gpu_id, bar1_off, req.length, fd) {
+    match os.map_video_prot(meta.gpu_id, bar1_off, req.length, prot, fd) {
         Ok(address) => {
             let recorded = routes.track_bar1_mapping(GspBar1Mapping {
                 client: req.client,
@@ -14926,8 +14931,10 @@ unsafe fn gsp_exec_map_memory(node: &mut Node, call: &Call, top: &mut [u8]) -> O
                 return Some(0);
             }
             gsp_wr_u64(top, 0x20, address);
-            // BAR1 mapping is reflected and write-combined (matches ControlNode::map_memory).
-            let out_flags = (flags & !(7 << 23) & !(3 << 15)) | (2 << 23) | (2 << 15);
+            // BAR1 mapping is reflected and write-combined (matches ControlNode::map_memory);
+            // reflect effective read-only access when the memory object is read-only.
+            let eff_flags = if meta.read_only { (flags & !3) | 1 } else { flags };
+            let out_flags = (eff_flags & !(7 << 23) & !(3 << 15)) | (2 << 23) | (2 << 15);
             gsp_wr_u32(top, 0x2c, out_flags);
             gsp_wr_u32(top, 0x28, status::OK.0);
         }
@@ -22632,15 +22639,19 @@ mod two_session_gr_tests {
     pub(super) static MOCK_BAR1_BASE: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
     pub(super) static MAP_VIDEO_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static MOCK_MAP_VIDEO_LAST_PROT: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
     #[no_mangle]
     unsafe extern "C" fn nv_rs_rmapi_os_map_video(
         gpu_id: u32,
         offset: u64,
         length: u64,
+        protection: u32,
         _descriptor: i32,
         address: *mut u64,
     ) -> u32 {
         MAP_VIDEO_CALLS.fetch_add(1, Ordering::SeqCst);
+        MOCK_MAP_VIDEO_LAST_PROT.store(protection, Ordering::SeqCst);
         let base = MOCK_BAR1_BASE.load(Ordering::SeqCst);
         if base != 0 {
             *MOCK_MAP_VIDEO_LAST.lock().unwrap() = Some((gpu_id, offset, length));
@@ -28751,15 +28762,26 @@ mod ga100_p2p_ipc_tests {
             let pte = crate::uvm_node::test_read_v2_pte(GPU1, f.client_b, VAS1_B, 0x4_0000_0000, 0x1000).unwrap();
             assert_ne!(pte & nv_rs_core::uvm::mmu_v2::PTE_READ_ONLY_TRUE, 0);
 
-            // 2. 0x4e VRAM arm refuses WRITE_ONLY (flags & 3 == 2) on a read_only 0x40 handle.
+            // 2. 0x4e VRAM arm refuses WRITE_ONLY (flags & 3 == 2) on a read_only 0x40 handle
+            //    without calling map_video, and propagates effective protection=1 (RO) into
+            //    nv_rs_rmapi_os_map_video for accepted Default/ReadOnly mappings while preserving
+            //    protection=3 (RW) for writable VRAM.
             let h_ro_vram = 0x5c00_5502u32;
             let off_ro = f.alloc_vram(
                 f.client_a, OWNER_A, h_ro_vram, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
                 UserBar1Placement::PreferBar1, true,
             );
+            let h_rw_vram = 0x5c00_5503u32;
+            let _off_rw = f.alloc_vram(
+                f.client_a, OWNER_A, h_rw_vram, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
             let mut ro_meta = routes.lookup_memory(f.client_a, h_ro_vram).unwrap();
             ro_meta.read_only = true;
             assert!(routes.track_memory(ro_meta));
+            two_session_gr_tests::MOCK_USER_MAP_OK.store(true, Ordering::SeqCst);
+            two_session_gr_tests::MOCK_MAP_VIDEO_LAST_PROT.store(0, Ordering::SeqCst);
+            let calls_before = two_session_gr_tests::MAP_VIDEO_CALLS.load(Ordering::SeqCst);
             let mut top4e = [0u8; 0x38];
             gsp_wr_u32(&mut top4e, 0x00, f.client_a);
             gsp_wr_u32(&mut top4e, 0x04, DEV0_A);
@@ -28773,6 +28795,40 @@ mod ga100_p2p_ipc_tests {
                 gsp_rd_u32(&top4e, 0x28),
                 nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0
             );
+            assert_eq!(
+                two_session_gr_tests::MAP_VIDEO_CALLS.load(Ordering::SeqCst),
+                calls_before,
+                "S5: refused WRITE_ONLY BAR1 map must never reach nv_rs_rmapi_os_map_video"
+            );
+            // Accepted Default (flags=0) and ReadOnly (flags=1) on RO VRAM both pass prot=1.
+            for req_flags in [0u32, 1u32] {
+                two_session_gr_tests::MOCK_MAP_VIDEO_LAST_PROT.store(0, Ordering::SeqCst);
+                gsp_wr_u32(&mut top4e, 0x08, h_ro_vram);
+                gsp_wr_u32(&mut top4e, 0x28, 0);
+                gsp_wr_u32(&mut top4e, 0x2c, req_flags);
+                assert_eq!(gsp_exec_map_memory(&mut *f.node, &call4e, &mut top4e), Some(0));
+                assert_eq!(gsp_rd_u32(&top4e, 0x28), status::OK.0);
+                assert_eq!(
+                    two_session_gr_tests::MOCK_MAP_VIDEO_LAST_PROT.load(Ordering::SeqCst),
+                    1,
+                    "S5: accepted RO BAR1 map (flags={req_flags}) must record protection=1"
+                );
+                assert_eq!(gsp_rd_u32(&top4e, 0x2c) & 3, 1);
+            }
+            // RW VRAM with Default (flags=0) passes prot=3; explicit ReadOnly (flags=1) passes prot=1.
+            for (req_flags, want_prot) in [(0u32, 3u32), (1u32, 1u32)] {
+                two_session_gr_tests::MOCK_MAP_VIDEO_LAST_PROT.store(0, Ordering::SeqCst);
+                gsp_wr_u32(&mut top4e, 0x08, h_rw_vram);
+                gsp_wr_u32(&mut top4e, 0x28, 0);
+                gsp_wr_u32(&mut top4e, 0x2c, req_flags);
+                assert_eq!(gsp_exec_map_memory(&mut *f.node, &call4e, &mut top4e), Some(0));
+                assert_eq!(gsp_rd_u32(&top4e, 0x28), status::OK.0);
+                assert_eq!(
+                    two_session_gr_tests::MOCK_MAP_VIDEO_LAST_PROT.load(Ordering::SeqCst),
+                    want_prot,
+                    "S5: RW BAR1 map (flags={req_flags}) must record protection={want_prot}"
+                );
+            }
 
             // 3. 0x57 peer DMA refuses WRITE_ONLY on read_only VRAM and forces Default to ReadOnly.
             let vas1_a = 0x5c00_0902u32;

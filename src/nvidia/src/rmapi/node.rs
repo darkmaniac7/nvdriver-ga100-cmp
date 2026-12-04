@@ -785,7 +785,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 status::OK
             }
             Backing::Video { offset: base, .. } => {
-                let address = match os.map_video(object.gpu, base + offset, length, descriptor) {
+                let prot = memory::map_protection(flags);
+                let address =
+                    match os.map_video_prot(object.gpu, base + offset, length, prot, descriptor) {
                     Ok(address) => address,
                     Err(status) => return status,
                 };

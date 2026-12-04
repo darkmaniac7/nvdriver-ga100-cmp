@@ -65,6 +65,7 @@ extern "C" {
         gpu_id: u32,
         offset: u64,
         length: u64,
+        protection: u32,
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
@@ -256,6 +257,17 @@ impl OsMemory for KernelOs {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        self.map_video_prot(gpu, offset, length, 3, descriptor)
+    }
+    /// BAR1 video-memory mapping with explicit `NV_PROTECT_*` protection.
+    fn map_video_prot(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        protection: u32,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
@@ -265,7 +277,9 @@ impl OsMemory for KernelOs {
             offset
         };
         // The C side refuses a descriptor of another GPU's node (nv-usermap.c:72).
-        match unsafe { nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address) } {
+        match unsafe {
+            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, protection, descriptor, &mut address)
+        } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
