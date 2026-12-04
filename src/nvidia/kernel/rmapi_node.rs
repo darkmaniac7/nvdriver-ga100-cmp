@@ -2341,6 +2341,19 @@ unsafe fn gsp_export_put_slot(
     let slots = &mut *ptr::addr_of_mut!(GSP_EXPORT_SLOTS);
     let existing = gsp_export_find_slot(fd_owner, index);
     let target_idx = if let Some(idx) = existing {
+        if !is_admin && slots[idx].creator_principal != creator_principal {
+            let mut owner_slots = 0usize;
+            let mut i = 0usize;
+            while i < MAX_GSP_EXPORT_SLOTS {
+                if slots[i].used && slots[i].creator_principal == creator_principal {
+                    owner_slots += 1;
+                }
+                i += 1;
+            }
+            if owner_slots >= MAX_GSP_EXPORT_SLOTS_PER_PRINCIPAL {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
         idx
     } else {
         let mut free_idx = None;
@@ -2448,6 +2461,30 @@ unsafe fn gsp_export_write_retained_slot(
     true
 }
 
+/// Allocates a client resource handle that collides with neither `GSP_ROUTES` nor
+/// `node.server` (up to 64 attempts), preventing auto-allocated handles (`hObjectNew == 0`)
+/// from aliasing or deleting pre-existing route-only objects.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gsp_alloc_free_handle(
+    node: &mut Node,
+    routes: &nv_rs_core::rmapi::gsp_route::GspRouteTable,
+    client: u32,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let mut tries = 0u32;
+    while tries < 64 {
+        let h = node.server.alloc_external_handle(client)?;
+        if h != client
+            && routes.lookup_object(client, h).is_none()
+            && node.server.object(client, h).is_none()
+        {
+            return Ok(h);
+        }
+        tries += 1;
+    }
+    Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn gsp_export_import_slot(
@@ -2478,23 +2515,7 @@ unsafe fn gsp_export_import_slot(
         return Err(status::INVALID_OBJECT_PARENT);
     }
     let resolved = if *dst_handle == 0 {
-        let mut candidate = 0u32;
-        let mut tries = 0u32;
-        while tries < 64 {
-            let h = node.server.alloc_external_handle(dst_client)?;
-            if h != dst_client
-                && routes.lookup_object(dst_client, h).is_none()
-                && node.server.object(dst_client, h).is_none()
-            {
-                candidate = h;
-                break;
-            }
-            tries += 1;
-        }
-        if candidate == 0 {
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
-        candidate
+        gsp_alloc_free_handle(node, routes, dst_client)?
     } else {
         let h = *dst_handle;
         if h == dst_client {
@@ -2829,7 +2850,7 @@ unsafe fn gsp_exec_os_unix_fd_control(
                     let st_init = gsp_export_init_fd(
                         &*node,
                         &*routes,
-                        call.caller.owner,
+                        caller_principal,
                         call.caller.admin,
                         fd_owner,
                         h_client,
@@ -2856,13 +2877,19 @@ unsafe fn gsp_exec_os_unix_fd_control(
                         let mut valid_st = status::OK;
                         let mut new_slots_needed = 0usize;
                         let mut cleared_slots = 0usize;
+                        let mut cleared_owner_slots = 0usize;
+                        let mut owner_takeover_slots = 0usize;
+                        let slots_ro = &*ptr::addr_of!(GSP_EXPORT_SLOTS);
                         let mut i = 0u16;
                         while i < num_objects {
                             let h_obj = gsp_rd_u32(params, 0x4c + 4 * usize::from(i));
-                            let slot_exists = gsp_export_find_slot(fd_owner, index + i).is_some();
+                            let existing_slot = gsp_export_find_slot(fd_owner, index + i);
                             if h_obj == 0 {
-                                if slot_exists {
+                                if let Some(slot_idx) = existing_slot {
                                     cleared_slots += 1;
+                                    if slots_ro[slot_idx].creator_principal == caller_principal {
+                                        cleared_owner_slots += 1;
+                                    }
                                 }
                             } else {
                                 let Some(mem) = gsp_lookup_exportable_memory(&*node, &*routes, h_client, h_obj) else {
@@ -2884,28 +2911,32 @@ unsafe fn gsp_exec_os_unix_fd_control(
                                     valid_st = status::INVALID_PARAMETER;
                                     break;
                                 }
-                                if !slot_exists {
+                                if let Some(slot_idx) = existing_slot {
+                                    if slots_ro[slot_idx].creator_principal != caller_principal {
+                                        owner_takeover_slots += 1;
+                                    }
+                                } else {
                                     new_slots_needed += 1;
                                 }
                             }
                             i += 1;
                         }
-                        if valid_st == status::OK && new_slots_needed > 0 {
-                            let slots = &*ptr::addr_of!(GSP_EXPORT_SLOTS);
+                        if valid_st == status::OK && (new_slots_needed > 0 || owner_takeover_slots > 0) {
                             let mut free_slots = cleared_slots;
                             let mut owner_slots = 0usize;
                             let mut k = 0usize;
                             while k < MAX_GSP_EXPORT_SLOTS {
-                                if !slots[k].used {
+                                if !slots_ro[k].used {
                                     free_slots += 1;
-                                } else if slots[k].creator_principal == caller_principal {
+                                } else if slots_ro[k].creator_principal == caller_principal {
                                     owner_slots += 1;
                                 }
                                 k += 1;
                             }
                             let net_owner = owner_slots
-                                .saturating_sub(cleared_slots)
-                                .saturating_add(new_slots_needed);
+                                .saturating_sub(cleared_owner_slots)
+                                .saturating_add(new_slots_needed)
+                                .saturating_add(owner_takeover_slots);
                             if free_slots < new_slots_needed
                                 || (!call.caller.admin && net_owner > MAX_GSP_EXPORT_SLOTS_PER_PRINCIPAL)
                             {
@@ -2961,7 +2992,9 @@ unsafe fn gsp_exec_os_unix_fd_control(
                                     let h_obj = gsp_rd_u32(params, 0x4c + 4 * usize::from(i));
                                     if h_obj != 0 {
                                         if let Some(mem) = gsp_lookup_exportable_memory(&*node, &*routes, h_client, h_obj) {
-                                            let _ = gsp_export_write_retained_slot(call.caller.owner, fd_owner, index + i, mem);
+                                            if !gsp_export_write_retained_slot(caller_principal, fd_owner, index + i, mem) {
+                                                release_memory_backing(mem.is_video, mem.gpu_id, mem.phys_or_token);
+                                            }
                                         }
                                     }
                                     i += 1;
@@ -3170,8 +3203,21 @@ unsafe fn gsp_exec_map_memory_dma_peer(
     };
     let nvos46_flags = gsp_rd_u32(top, 0x20);
     let prot = match nvos46_flags & 0x3 {
-        0 | 2 => nv_rs_core::uvm::va_space::Protection::ReadWrite,
+        0 => {
+            if mem.read_only {
+                nv_rs_core::uvm::va_space::Protection::ReadOnly
+            } else {
+                nv_rs_core::uvm::va_space::Protection::ReadWrite
+            }
+        }
         1 => nv_rs_core::uvm::va_space::Protection::ReadOnly,
+        2 => {
+            if mem.read_only {
+                gsp_wr_u32(top, 0x38, nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0);
+                return 0;
+            }
+            nv_rs_core::uvm::va_space::Protection::ReadWrite
+        }
         _ => {
             gsp_wr_u32(top, 0x38, status::INVALID_ARGUMENT.0);
             return 0;
@@ -4036,7 +4082,10 @@ pub(crate) unsafe fn lookup_memory_writable(client: u32, handle: u32) -> bool {
     if let Some(obj) = (&*ptr).classes.memory.find(client, handle) {
         return match obj.backing {
             nv_rs_core::rmapi::memory::Backing::UserPages { writable, .. } => writable,
-            nv_rs_core::rmapi::memory::Backing::System { .. } => {
+            nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
+                if pages != 0 && nv_rs_rmapi_os_token_is_read_only_user_pinned(pages) {
+                    return false;
+                }
                 !(&*ptr::addr_of!(GSP_ROUTES))
                     .lookup_memory(client, handle)
                     .is_some_and(|m| m.read_only)
@@ -4045,7 +4094,16 @@ pub(crate) unsafe fn lookup_memory_writable(client: u32, handle: u32) -> bool {
         };
     }
     if let Some(meta) = (&*ptr::addr_of!(GSP_ROUTES)).lookup_memory(client, handle) {
-        return !meta.read_only;
+        if meta.read_only {
+            return false;
+        }
+        if !meta.is_video
+            && meta.phys_or_token != 0
+            && nv_rs_rmapi_os_token_is_read_only_user_pinned(meta.phys_or_token)
+        {
+            return false;
+        }
+        return true;
     }
     true
 }
@@ -11049,6 +11107,7 @@ extern "C" {
     ) -> i32;
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> bool;
     fn nv_rs_rmapi_os_token_is_user_pinned(token: u64) -> bool;
+    fn nv_rs_rmapi_os_token_is_read_only_user_pinned(token: u64) -> bool;
     fn nv_rs_rmapi_caller_principal() -> u64;
     fn nv_rs_rmapi_os_release_pages(token: u64);
     fn nv_rs_rmapi_os_alloc_pages_count(token: u64) -> u64;
@@ -11781,7 +11840,7 @@ unsafe fn gsp_exec_vidmem_alloc_0x2b(
         0
     };
     let resolved_new = if h_new == 0 {
-        match node.server.alloc_external_handle(h_root) {
+        match gsp_alloc_free_handle(node, routes, h_root) {
             Ok(h) => {
                 gsp_wr_u32(top, 8, h);
                 h
@@ -12905,7 +12964,7 @@ unsafe fn gsp_exec_tsg_alloc(
     }
     gsp_sync_static_info(node, gpu_id);
     let resolved_new = if h_new == 0 {
-        match node.server.alloc_external_handle(h_root) {
+        match gsp_alloc_free_handle(node, routes, h_root) {
             Ok(h) => {
                 gsp_wr_u32(top, 8, h);
                 h
@@ -13201,7 +13260,7 @@ unsafe fn gsp_exec_channel_alloc(
     }
     gsp_sync_static_info(node, gpu_id);
     let resolved_new = if h_new == 0 {
-        match node.server.alloc_external_handle(h_root) {
+        match gsp_alloc_free_handle(node, routes, h_root) {
             Ok(h) => {
                 gsp_wr_u32(top, 8, h);
                 h
@@ -13875,7 +13934,7 @@ unsafe fn gsp_exec_event_alloc(
     }
     let orig_notify_index = gsp_rd_u32(params, 12);
     let resolved_new = if h_new == 0 {
-        match node.server.alloc_external_handle(h_root) {
+        match gsp_alloc_free_handle(node, routes, h_root) {
             Ok(h) => {
                 gsp_wr_u32(top, 8, h);
                 h
@@ -14209,6 +14268,22 @@ unsafe fn gsp_exec_host_sysmem_alloc(
         gsp_wr_u32(top, status_off, status::INSERT_DUPLICATE_NAME.0);
         return 0;
     }
+    let prealloc_handle = if req_new == 0
+        && node.server.client_owner(h_root) == Some(call.caller.owner)
+    {
+        match gsp_alloc_free_handle(node, &*ptr::addr_of!(GSP_ROUTES), h_root) {
+            Ok(h) => {
+                gsp_wr_u32(top, 8, h);
+                true
+            }
+            Err(st) => {
+                gsp_wr_u32(top, status_off, st.0);
+                return 0;
+            }
+        }
+    } else {
+        false
+    };
     let rc = node.execute_full(
         &mut KernelOs,
         &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -14219,6 +14294,9 @@ unsafe fn gsp_exec_host_sysmem_alloc(
         pending,
     );
     if rc != 0 || gsp_rd_u32(top, status_off) != 0 {
+        if prealloc_handle {
+            gsp_wr_u32(top, 8, 0);
+        }
         return rc;
     }
     let resolved_new = gsp_rd_u32(top, 8);
@@ -14721,6 +14799,10 @@ unsafe fn gsp_exec_map_memory(node: &mut Node, call: &Call, top: &mut [u8]) -> O
             return Some(0);
         }
     };
+    if meta.read_only && (flags & 3) == 2 {
+        gsp_wr_u32(top, 0x28, nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0);
+        return Some(0);
+    }
     if let Err(st) = memory::map_range(meta.size, req.offset, req.length) {
         gsp_wr_u32(top, 0x28, st.0);
         return Some(0);
@@ -15544,7 +15626,7 @@ unsafe fn gsp_exec_control(
     }
     if cmd == 0x0041_0118 && params.len() == 8 {
         if let Some(meta) = routes.lookup_memory(h_client, h_object) {
-            if meta.is_video || (meta.is_vmm_import && node.gpus.gsp_vmm_ipc) {
+            if meta.is_video || (!meta.gsp_registered && meta.is_vmm_import && node.gpus.gsp_vmm_ipc) {
                 if node.server.client_owner(h_client) != Some(call.caller.owner) {
                     gsp_wr_u32(top, 28, status::INVALID_CLIENT.0);
                     return Some(0);
@@ -16148,17 +16230,44 @@ unsafe fn gsp_exec_free(
     // applies RC_TRIGGERED before a later free completes).
     gsp_rc_flush(Some(&*node), &*routes, GSP_RC_FLUSH_ALL);
     routes.remove_object(h_root, h_obj);
-    let dev_vram_pins = if obj_class == gsp_route::CLASS_DEVICE {
-        routes.remove_device_vram_pins(
+    let (dev_vram_pins, dev_dup_sysmem) = if obj_class == gsp_route::CLASS_DEVICE {
+        let pins = routes.remove_device_vram_pins(
             h_root,
             h_obj,
             gpu_id,
-            |p| node.classes.find(h_root, p).is_some_and(|e| e.parent == h_obj),
+            |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PINS),
             &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PIN_OBJS),
-        )
+        );
+        let dups = routes.remove_device_dup_sysmem(
+            h_root,
+            h_obj,
+            gpu_id,
+            |p| node.classes.find(h_root, p).map(|e| e.parent == h_obj),
+            |obj| node.server.forget_object_shares(h_root, obj),
+            &mut *ptr::addr_of_mut!(GSP_CLEANUP_DUP_SYSMEM),
+        );
+        (pins, dups)
+    } else if obj_class == gsp_route::CLASS_SUBDEVICE {
+        let pins = routes.remove_device_vram_pins(
+            h_root,
+            h_obj,
+            0,
+            |_| Some(false),
+            &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PINS),
+            &mut *ptr::addr_of_mut!(GSP_CLEANUP_VRAM_PIN_OBJS),
+        );
+        let dups = routes.remove_device_dup_sysmem(
+            h_root,
+            h_obj,
+            0,
+            |_| Some(false),
+            |obj| node.server.forget_object_shares(h_root, obj),
+            &mut *ptr::addr_of_mut!(GSP_CLEANUP_DUP_SYSMEM),
+        );
+        (pins, dups)
     } else {
-        0
+        (0, 0)
     };
     // GSP-RM frees a TSG's or Device's channels (and a Device's TSGs) with it, and their ChIDs
     // go back to the pool below: drop their routes first (gsp_drop_child_routes).
@@ -16212,6 +16321,34 @@ unsafe fn gsp_exec_free(
                 record_peer_vram_quarantine(gpu_id, gid, fb_off, 0);
             }
             p_idx += 1;
+        }
+    }
+    if dev_dup_sysmem > 0 && gsp_ok {
+        let dup_buf = &*ptr::addr_of!(GSP_CLEANUP_DUP_SYSMEM);
+        let mut flushed = false;
+        let mut flush_ok = true;
+        let mut d_idx = 0usize;
+        while d_idx < dev_dup_sysmem {
+            let (gid, tok, cached) = dup_buf[d_idx];
+            let evict_ok = if cached && gid != 0 {
+                if !flushed {
+                    flush_ok = flush_gpu_l2_sysmem(
+                        gid,
+                        crate::gsp_bringup::evict_reason::RM_FREE,
+                        h_obj,
+                    );
+                    flushed = true;
+                }
+                flush_ok
+            } else {
+                true
+            };
+            if evict_ok {
+                nv_rs_rmapi_os_release_pages(tok);
+            } else {
+                record_l2_quarantined_token(gid, tok);
+            }
+            d_idx += 1;
         }
     }
     if let Some(m) = mem_meta {
@@ -16493,6 +16630,22 @@ unsafe fn gsp_try_execute(
                     gsp_wr_u32(top, status_off, status::INSERT_DUPLICATE_NAME.0);
                     return Some(0);
                 }
+                let prealloc_handle = if h_new == 0
+                    && node.server.client_owner(h_root) == Some(call.caller.owner)
+                {
+                    match gsp_alloc_free_handle(node, routes, h_root) {
+                        Ok(h) => {
+                            gsp_wr_u32(top, 8, h);
+                            true
+                        }
+                        Err(st) => {
+                            gsp_wr_u32(top, status_off, st.0);
+                            return Some(0);
+                        }
+                    }
+                } else {
+                    false
+                };
                 // Preserve untouched caller params for 0x90f1 (56 B) so local vaspace::construct
                 // mutations do not alter the exact NV_VASPACE_ALLOCATION_PARAMETERS sent to GSP-RM.
                 let mut orig_vas_params = [0u8; 56];
@@ -16514,6 +16667,9 @@ unsafe fn gsp_try_execute(
                     pending,
                 );
                 if rc != 0 || gsp_rd_u32(top, status_off) != 0 {
+                    if prealloc_handle {
+                        gsp_wr_u32(top, 8, 0);
+                    }
                     return Some(rc);
                 }
                 let resolved_new = gsp_rd_u32(top, 8);
@@ -16604,7 +16760,7 @@ unsafe fn gsp_try_execute(
                 return Some(0);
             }
             let resolved_new = if h_new == 0 {
-                match node.server.alloc_external_handle(h_root) {
+                match gsp_alloc_free_handle(node, routes, h_root) {
                     Ok(h) => {
                         gsp_wr_u32(top, 8, h);
                         h
@@ -16726,7 +16882,7 @@ unsafe fn gsp_try_execute(
                 return Some(0);
             }
             let resolved_dst = if dst_obj == 0 {
-                match node.server.alloc_external_handle(dst_client) {
+                match gsp_alloc_free_handle(node, routes, dst_client) {
                     Ok(h) => {
                         gsp_wr_u32(top, 8, h);
                         h
@@ -16939,6 +17095,7 @@ unsafe fn gsp_try_execute(
                         mem_meta.gsp_registered = true;
                         mem_meta.owns_os_ref = false;
                         mem_meta.owns_vram_pin = retained_vram_pin.is_some();
+                        mem_meta.is_vmm_import = false;
                         if mem_meta.is_video && mem_meta.phys_or_token != 0 {
                             mem_meta.bar1_offset = mem_meta.phys_or_token;
                         }
@@ -16947,9 +17104,13 @@ unsafe fn gsp_try_execute(
                                 mem_meta.owns_os_ref = true;
                                 retained_sysmem_token = mem_meta.phys_or_token;
                                 retained_sysmem_cached = mem_meta.gpu_cacheable;
+                            } else {
+                                tracked = false;
                             }
                         }
-                        tracked = routes.track_memory(mem_meta);
+                        if tracked {
+                            tracked = routes.track_memory(mem_meta);
+                        }
                         if tracked && mem_meta.is_video {
                             fb_taint_shared(
                                 mem_meta.gpu_id,
@@ -22340,6 +22501,8 @@ mod two_session_gr_tests {
         core::sync::atomic::AtomicU64::new(1000);
     pub(super) static MOCK_USER_PINNED_TOKEN: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
+    pub(super) static MOCK_USER_PINNED_RO_TOKEN: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
     pub(super) static MOCK_LAST_ADD_CONTEXT_PROT: AtomicU32 = AtomicU32::new(0);
     pub(super) static MOCK_ALLOC_PAGES_NODE_CALLS: AtomicU32 = AtomicU32::new(0);
     pub(super) static MOCK_ALLOC_PAGES_LEGACY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -22351,6 +22514,11 @@ mod two_session_gr_tests {
     extern "C" fn nv_rs_rmapi_os_token_is_user_pinned(token: u64) -> bool {
         let pinned = MOCK_USER_PINNED_TOKEN.load(Ordering::SeqCst);
         pinned != 0 && token == pinned
+    }
+    #[no_mangle]
+    extern "C" fn nv_rs_rmapi_os_token_is_read_only_user_pinned(token: u64) -> bool {
+        let ro_pinned = MOCK_USER_PINNED_RO_TOKEN.load(Ordering::SeqCst);
+        ro_pinned != 0 && token == ro_pinned
     }
     #[no_mangle]
     extern "C" fn nv_rs_rmapi_os_alloc_pages_node(
@@ -25708,6 +25876,7 @@ mod ga100_p2p_ipc_tests {
             MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
             two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(1000, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_TOKEN.store(0, Ordering::SeqCst);
+            two_session_gr_tests::MOCK_USER_PINNED_RO_TOKEN.store(0, Ordering::SeqCst);
             two_session_gr_tests::MOCK_LAST_ADD_CONTEXT_PROT.store(0, Ordering::SeqCst);
             two_session_gr_tests::MOCK_GSP_VMM_IPC.store(false, Ordering::SeqCst);
             crate::uvm_node::test_set_gpu_bar1_override(None);
@@ -25950,6 +26119,7 @@ mod ga100_p2p_ipc_tests {
             MOCK_FWD_FAIL_29.store(false, Ordering::SeqCst);
             two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(1000, Ordering::SeqCst);
             two_session_gr_tests::MOCK_USER_PINNED_TOKEN.store(0, Ordering::SeqCst);
+            two_session_gr_tests::MOCK_USER_PINNED_RO_TOKEN.store(0, Ordering::SeqCst);
             two_session_gr_tests::MOCK_GSP_VMM_IPC.store(false, Ordering::SeqCst);
             crate::uvm_node::test_set_gpu_bar1_override(None);
             crate::gsp_bringup::tests::TEST_L2_EVICT_ENABLED
@@ -27811,6 +27981,603 @@ mod ga100_p2p_ipc_tests {
                 gsp_try_execute(&mut *f.node, &call_ps_b, &mut top_ps, &mut ps16, &mut [], &mut w),
                 None,
                 "dF8: 16-byte 0x0041_0118 must not answer locally"
+            );
+        }
+    }
+
+    #[test]
+    fn safety4_s1_3d0b_principal_fd_and_slot_quotas_and_cross_principal_takeover() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let h_vram = 0x5c00_e101u32;
+            let _ = f.alloc_vram(
+                f.client_a, OWNER_A, h_vram, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+            let h_vram_b = 0x5c00_e102u32;
+            let _ = f.alloc_vram(
+                f.client_b, OWNER_B, h_vram_b, GPU0, DEV0_B, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+
+            // 1. Non-admin (principal=5100) calling 0x3d0b across 64 distinct FDs hits the
+            //    per-principal 64-FD cap on FD #65, even when using a second control file owner.
+            two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(5100, Ordering::SeqCst);
+            let mut p3b = [0u8; 2128];
+            gsp_wr_u32(&mut p3b, 4, DEV0_A);
+            p3b[8..10].copy_from_slice(&4u16.to_le_bytes());
+            gsp_wr_u32(&mut p3b, 0x4c, h_vram);
+            p3b[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes());
+            for fd in 0..MAX_GSP_EXPORT_FDS_PER_PRINCIPAL {
+                gsp_wr_u32(&mut p3b, 0, (1000 + fd) as u32);
+                assert_eq!(
+                    f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d0b, &mut p3b),
+                    Some(status::OK.0),
+                    "0x3d0b fd #{fd} under quota must succeed"
+                );
+            }
+            // 65th FD from a different control file (client_b / OWNER_B) with same principal -> refused.
+            gsp_wr_u32(&mut p3b, 0, 1999);
+            gsp_wr_u32(&mut p3b, 4, DEV0_B);
+            gsp_wr_u32(&mut p3b, 0x4c, h_vram_b);
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d0b, &mut p3b),
+                Some(status::INSUFFICIENT_RESOURCES.0),
+                "S1: 0x3d0b must enforce per-principal FD cap across distinct control files"
+            );
+            // Admin caller is not starved.
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, true, f.client_b, f.client_b, 0x0000_3d0b, &mut p3b),
+                Some(status::OK.0)
+            );
+
+            // 2. Non-admin (principal=5200) calling 0x3d0b across two batches totaling 300 + 213 = 513
+            //    slots must be rejected at the 512-slot per-principal cap.
+            two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(5200, Ordering::SeqCst);
+            let mut batch1 = [0u8; 2128];
+            gsp_wr_u32(&mut batch1, 0, 2100);
+            gsp_wr_u32(&mut batch1, 4, DEV0_A);
+            batch1[8..10].copy_from_slice(&512u16.to_le_bytes());
+            for i in 0..300usize {
+                gsp_wr_u32(&mut batch1, 0x4c + 4 * i, h_vram);
+            }
+            batch1[0x84c..0x84e].copy_from_slice(&300u16.to_le_bytes());
+            assert_eq!(
+                f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d0b, &mut batch1),
+                Some(status::OK.0)
+            );
+
+            let mut batch2 = [0u8; 2128];
+            gsp_wr_u32(&mut batch2, 0, 2101);
+            gsp_wr_u32(&mut batch2, 4, DEV0_B);
+            batch2[8..10].copy_from_slice(&512u16.to_le_bytes());
+            for i in 0..213usize {
+                gsp_wr_u32(&mut batch2, 0x4c + 4 * i, h_vram_b);
+            }
+            batch2[0x84c..0x84e].copy_from_slice(&213u16.to_le_bytes());
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d0b, &mut batch2),
+                Some(status::INSUFFICIENT_RESOURCES.0),
+                "S1: 0x3d0b must enforce per-principal 512-slot cap across batches"
+            );
+
+            // Exact fill to 512 slots (212 more) succeeds.
+            batch2[0x84c..0x84e].copy_from_slice(&212u16.to_le_bytes());
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d0b, &mut batch2),
+                Some(status::OK.0)
+            );
+
+            // 3. Cross-principal takeover: principal=5300 creates 2 slots on fd 2200;
+            //    principal=5200 (already at 512/512 slots) tries to clear slot 0 (owned by 5300)
+            //    and overwrite slot 1 (owned by 5300) -> MUST be refused because clearing 5300's
+            //    slot does not credit 5200's quota and overwriting takes ownership of slot 1.
+            two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(5300, Ordering::SeqCst);
+            let mut p_other = [0u8; 2128];
+            gsp_wr_u32(&mut p_other, 0, 2200);
+            gsp_wr_u32(&mut p_other, 4, DEV0_A);
+            p_other[8..10].copy_from_slice(&4u16.to_le_bytes());
+            gsp_wr_u32(&mut p_other, 0x4c, h_vram);
+            gsp_wr_u32(&mut p_other, 0x50, h_vram);
+            p_other[0x84c..0x84e].copy_from_slice(&2u16.to_le_bytes());
+            assert_eq!(
+                f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d0b, &mut p_other),
+                Some(status::OK.0)
+            );
+
+            two_session_gr_tests::MOCK_CALLER_PRINCIPAL.store(5200, Ordering::SeqCst);
+            let mut p_takeover = [0u8; 2128];
+            gsp_wr_u32(&mut p_takeover, 0, 2200);
+            gsp_wr_u32(&mut p_takeover, 4, DEV0_B);
+            gsp_wr_u32(&mut p_takeover, 0x4c, 0); // clear principal 5300 slot 0
+            gsp_wr_u32(&mut p_takeover, 0x50, h_vram_b); // overwrite principal 5300 slot 1
+            p_takeover[0x84c..0x84e].copy_from_slice(&2u16.to_le_bytes());
+            assert_eq!(
+                f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d0b, &mut p_takeover),
+                Some(status::INSUFFICIENT_RESOURCES.0),
+                "S1: clearing/overwriting another principal slot must not bypass caller quota"
+            );
+        }
+    }
+
+    #[test]
+    fn safety4_s2_auto_handle_skips_preexisting_route_only_objects() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // Predict the next three handles node.server.alloc_external_handle(client_a) will emit.
+            let h0 = f.node.server.alloc_external_handle(f.client_a).unwrap();
+            let h_lazy_40 = h0.wrapping_add(1);
+            let h_imp_3e = h0.wrapping_add(2);
+            let h_lazy_40_b = h0.wrapping_add(3);
+
+            // Place route-only objects at those exact handle values (unknown to node.server!).
+            let off_a = f.alloc_vram(
+                f.client_a, OWNER_A, h_lazy_40, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+            assert!(routes.track_object(f.client_a, h_imp_3e, GPU0, 0x003e));
+            assert!(routes.track_memory(GspMemoryMeta {
+                client: f.client_a,
+                object: h_imp_3e,
+                gpu_id: GPU0,
+                class: 0x003e,
+                is_video: false,
+                gpu_cacheable: false,
+                gsp_registered: false,
+                pte_kind: 0,
+                phys_or_token: 0x5200_3e01,
+                bar1_offset: 0,
+                size: 0x1000,
+                p2p_owner: 0,
+                h_device: DEV0_A,
+                os02_flags: 0,
+                owns_os_ref: true,
+                owns_vram_pin: false,
+                read_only: false,
+                is_vmm_import: true,
+            }));
+            let _ = f.alloc_vram(
+                f.client_a, OWNER_A, h_lazy_40_b, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+
+            // Allocate a local Device on GPU0 in node.classes so mirror-local 0x90f1 has a local parent.
+            let dev0_a_local = 0x5c00_1a00u32;
+            let call2b = Call { caller: caller_for(OWNER_A, false), escape: 0x2b, control_node: true };
+            let mut w = UserWrites::default();
+            let mut top_dev = [0u8; 0x30];
+            gsp_wr_u32(&mut top_dev, 0, f.client_a);
+            gsp_wr_u32(&mut top_dev, 4, f.client_a);
+            gsp_wr_u32(&mut top_dev, 8, dev0_a_local);
+            gsp_wr_u32(&mut top_dev, 12, gsp_route::CLASS_DEVICE);
+            gsp_wr_u64(&mut top_dev, 16, 1);
+            gsp_wr_u32(&mut top_dev, 24, 56);
+            let mut dev_p = [0u8; 56];
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call2b, &mut top_dev, &mut dev_p, &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top_dev, 40), status::OK.0);
+
+            // 1. 0x2b 0x90f1 mirror-local with hObjectNew == 0 must skip h_lazy_40, h_imp_3e,
+            //    and h_lazy_40_b without failing or clobbering any of them.
+            let mut top_vas = [0u8; 0x30];
+            gsp_wr_u32(&mut top_vas, 0, f.client_a);
+            gsp_wr_u32(&mut top_vas, 4, dev0_a_local);
+            gsp_wr_u32(&mut top_vas, 8, 0); // auto-allocate
+            gsp_wr_u32(&mut top_vas, 12, gsp_route::CLASS_FERMI_VASPACE_A);
+            gsp_wr_u64(&mut top_vas, 16, 1);
+            gsp_wr_u32(&mut top_vas, 24, 56);
+            let mut vas_p = [0u8; 56];
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call2b, &mut top_vas, &mut vas_p, &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top_vas, 40), status::OK.0);
+            let h_vas_out = gsp_rd_u32(&top_vas, 8);
+            assert_ne!(h_vas_out, 0);
+            assert_ne!(h_vas_out, h_lazy_40);
+            assert_ne!(h_vas_out, h_imp_3e);
+            assert_ne!(h_vas_out, h_lazy_40_b);
+
+            // 2. Same for 0x2b host sysmem (0x3e) with hObjectNew == 0 right before a colliding handle.
+            let h_next = f.node.server.alloc_external_handle(f.client_a).unwrap();
+            let h_collide_sys = h_next.wrapping_add(1);
+            assert!(routes.track_object(f.client_a, h_collide_sys, GPU0, 0x003e));
+            assert!(routes.track_memory(GspMemoryMeta {
+                client: f.client_a,
+                object: h_collide_sys,
+                gpu_id: GPU0,
+                class: 0x003e,
+                is_video: false,
+                gpu_cacheable: false,
+                gsp_registered: false,
+                pte_kind: 0,
+                phys_or_token: 0x5200_3e99,
+                bar1_offset: 0,
+                size: 0x1000,
+                p2p_owner: 0,
+                h_device: DEV0_A,
+                os02_flags: 0,
+                owns_os_ref: true,
+                owns_vram_pin: false,
+                read_only: false,
+                is_vmm_import: true,
+            }));
+            let mut top_sys = [0u8; 0x30];
+            gsp_wr_u32(&mut top_sys, 0, f.client_a);
+            gsp_wr_u32(&mut top_sys, 4, dev0_a_local);
+            gsp_wr_u32(&mut top_sys, 8, 0); // auto-allocate
+            gsp_wr_u32(&mut top_sys, 12, 0x003e);
+            gsp_wr_u64(&mut top_sys, 16, 1);
+            gsp_wr_u32(&mut top_sys, 24, 0x60);
+            let mut sys_p = [0u8; 0x60];
+            gsp_wr_u32(&mut sys_p, 0x00, f.client_a);
+            gsp_wr_u32(&mut sys_p, 0x04, DEV0_A);
+            gsp_wr_u64(&mut sys_p, 0x38, 0x1000);
+            gsp_wr_u32(&mut sys_p, 0x24, 0x0200_0000);
+            let _ = gsp_try_execute(&mut *f.node, &call2b, &mut top_sys, &mut sys_p, &mut [], &mut w);
+            assert_ne!(gsp_rd_u32(&top_sys, 8), h_collide_sys);
+            // Pre-existing route-only objects MUST still be intact and unmodified!
+            assert_eq!(routes.lookup_object(f.client_a, h_lazy_40), Some((GPU0, 0x0040)));
+            assert_eq!(routes.lookup_memory(f.client_a, h_lazy_40).unwrap().phys_or_token, off_a);
+            assert_eq!(routes.lookup_memory(f.client_a, h_imp_3e).unwrap().phys_or_token, 0x5200_3e01);
+            assert_eq!(routes.lookup_memory(f.client_a, h_collide_sys).unwrap().phys_or_token, 0x5200_3e99);
+
+            // 3. 0x34 dup with dst_obj == 0 also skips a pre-existing route-only handle.
+            let h_dup_base = f.node.server.alloc_external_handle(f.client_a).unwrap();
+            let h_dup_collide = h_dup_base.wrapping_add(1);
+            assert!(routes.track_object(f.client_a, h_dup_collide, GPU0, 0x0040));
+            let mut top34 = [0u8; 0x1c];
+            gsp_wr_u32(&mut top34, 0, f.client_a);
+            gsp_wr_u32(&mut top34, 4, DEV0_A);
+            gsp_wr_u32(&mut top34, 8, 0); // auto-allocate
+            gsp_wr_u32(&mut top34, 12, f.client_a);
+            gsp_wr_u32(&mut top34, 16, h_lazy_40);
+            let call34 = Call { caller: caller_for(OWNER_A, false), escape: 0x34, control_node: true };
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call34, &mut top34, &mut [], &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top34, 24), status::OK.0);
+            let h_dup_out = gsp_rd_u32(&top34, 8);
+            assert_ne!(h_dup_out, 0);
+            assert_ne!(h_dup_out, h_dup_collide);
+        }
+    }
+
+    #[test]
+    fn safety4_s3_same_gpu_34_sysmem_retain_fail_rolls_back_and_clears_vmm_import() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // Insert a GSP-registered imported sysmem handle on GPU0.
+            let h_src = 0x5c00_3e53u32;
+            let tok = 0x5300_1000u64;
+            assert!(routes.track_object(f.client_a, h_src, GPU0, 0x003e));
+            assert!(routes.track_memory(GspMemoryMeta {
+                client: f.client_a,
+                object: h_src,
+                gpu_id: GPU0,
+                class: 0x003e,
+                is_video: false,
+                gpu_cacheable: false,
+                gsp_registered: true,
+                pte_kind: 0,
+                phys_or_token: tok,
+                bar1_offset: 0,
+                size: 0x20_0000,
+                p2p_owner: 0,
+                h_device: DEV0_A,
+                os02_flags: 0,
+                owns_os_ref: true,
+                owns_vram_pin: false,
+                read_only: false,
+                is_vmm_import: true,
+            }));
+
+            // 1. FAIL_RETAIN_PAGES=true: same-GPU 0x34 dup MUST roll back GSP-RM (send 0x29),
+            //    return INSUFFICIENT_RESOURCES, and leave no route!
+            let h_fail = 0x5c00_3e54u32;
+            two_session_gr_tests::FAIL_RETAIN_PAGES.store(true, Ordering::SeqCst);
+            MOCK_FWD_LOG.lock().unwrap().clear();
+            let mut top34 = [0u8; 0x1c];
+            gsp_wr_u32(&mut top34, 0, f.client_a);
+            gsp_wr_u32(&mut top34, 4, DEV0_A);
+            gsp_wr_u32(&mut top34, 8, h_fail);
+            gsp_wr_u32(&mut top34, 12, f.client_a);
+            gsp_wr_u32(&mut top34, 16, h_src);
+            let call34 = Call { caller: caller_for(OWNER_A, false), escape: 0x34, control_node: true };
+            let mut w = UserWrites::default();
+            let res = gsp_try_execute(&mut *f.node, &call34, &mut top34, &mut [], &mut [], &mut w);
+            two_session_gr_tests::FAIL_RETAIN_PAGES.store(false, Ordering::SeqCst);
+            assert_eq!(res, Some(0));
+            assert_eq!(gsp_rd_u32(&top34, 24), status::INSUFFICIENT_RESOURCES.0);
+            assert!(routes.lookup_object(f.client_a, h_fail).is_none());
+            assert!(routes.lookup_memory(f.client_a, h_fail).is_none());
+            assert!(
+                MOCK_FWD_LOG.lock().unwrap().iter().any(|&(g, esc)| g == GPU0 && esc == 0x29),
+                "S3: failed sysmem retain on same-GPU 0x34 must roll back with GSP 0x29"
+            );
+
+            // 2. With retain succeeding: same-GPU 0x34 dup clears is_vmm_import so 0x0041_0118
+            //    forwards to GSP-RM instead of short-circuiting to 4 KiB.
+            let h_ok = 0x5c00_3e55u32;
+            gsp_wr_u32(&mut top34, 8, h_ok);
+            gsp_wr_u32(&mut top34, 24, 0);
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call34, &mut top34, &mut [], &mut [], &mut w),
+                Some(0)
+            );
+            assert_eq!(gsp_rd_u32(&top34, 24), status::OK.0);
+            let dup_meta = routes.lookup_memory(f.client_a, h_ok).unwrap();
+            assert!(dup_meta.owns_os_ref);
+            assert!(dup_meta.gsp_registered);
+            assert!(!dup_meta.is_vmm_import, "S3: GSP-registered dup must clear is_vmm_import");
+
+            MOCK_FWD_LOG.lock().unwrap().clear();
+            let mut top_ps = [0u8; 0x20];
+            gsp_wr_u32(&mut top_ps, 0, f.client_a);
+            gsp_wr_u32(&mut top_ps, 4, h_ok);
+            gsp_wr_u32(&mut top_ps, 8, 0x0041_0118);
+            gsp_wr_u32(&mut top_ps, 24, 8);
+            let mut ps8 = [0u8; 8];
+            let call_ps = Call { caller: caller_for(OWNER_A, false), escape: 0x2a, control_node: true };
+            assert_eq!(
+                gsp_try_execute(&mut *f.node, &call_ps, &mut top_ps, &mut ps8, &mut [], &mut w),
+                Some(0)
+            );
+            assert!(
+                MOCK_FWD_LOG.lock().unwrap().iter().any(|&(g, esc)| g == GPU0 && esc == 0x2a),
+                "S3: GSP-registered dup must forward 0x0041_0118 to GSP-RM"
+            );
+        }
+    }
+
+    #[test]
+    fn safety4_s4_subdevice_free_multi_device_isolation_and_device_dup_sysmem() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // Allocate two Devices (dev1_b1, dev1_b2) on GPU1 plus two Subdevices (sub_a under
+            // dev1_b1, sub_b under dev1_b2) recorded in node.classes so parent links are exact.
+            let dev1_b1 = 0x5c00_1d01u32;
+            let dev1_b2 = 0x5c00_1d02u32;
+            let sub_a = 0x5c00_2091u32;
+            let sub_b = 0x5c00_2092u32;
+            let call2b = Call { caller: caller_for(OWNER_B, false), escape: 0x2b, control_node: true };
+            let mut w = UserWrites::default();
+            for h_dev in [dev1_b1, dev1_b2] {
+                let mut top_d = [0u8; 0x30];
+                gsp_wr_u32(&mut top_d, 0, f.client_b);
+                gsp_wr_u32(&mut top_d, 4, f.client_b);
+                gsp_wr_u32(&mut top_d, 8, h_dev);
+                gsp_wr_u32(&mut top_d, 12, gsp_route::CLASS_DEVICE);
+                gsp_wr_u64(&mut top_d, 16, 1);
+                gsp_wr_u32(&mut top_d, 24, 56);
+                let mut dev_p = [0u8; 56];
+                gsp_wr_u32(&mut dev_p, 0, 1); // instance 1 -> GPU1
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_d, &mut dev_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_d, 40), status::OK.0);
+            }
+            for (parent_dev, h_sub) in [(dev1_b1, sub_a), (dev1_b2, sub_b)] {
+                let mut top_s = [0u8; 0x30];
+                gsp_wr_u32(&mut top_s, 0, f.client_b);
+                gsp_wr_u32(&mut top_s, 4, parent_dev);
+                gsp_wr_u32(&mut top_s, 8, h_sub);
+                gsp_wr_u32(&mut top_s, 12, gsp_route::CLASS_SUBDEVICE);
+                gsp_wr_u64(&mut top_s, 16, 1);
+                gsp_wr_u32(&mut top_s, 24, 4);
+                let mut sub_p = [0u8; 4];
+                assert_eq!(
+                    gsp_try_execute(&mut *f.node, &call2b, &mut top_s, &mut sub_p, &mut [], &mut w),
+                    Some(0)
+                );
+                assert_eq!(gsp_rd_u32(&top_s, 40), status::OK.0);
+            }
+
+            // Export VRAM from GPU0 and import under sub_a and sub_b.
+            let h_src = 0x5c00_4401u32;
+            let off = f.alloc_vram(
+                f.client_a, OWNER_A, h_src, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+            let mut p35 = [0u8; 24];
+            gsp_wr_u32(&mut p35, 0, 1);
+            gsp_wr_u32(&mut p35, 4, DEV0_A);
+            gsp_wr_u32(&mut p35, 12, h_src);
+            gsp_wr_u32(&mut p35, 16, 74);
+            assert_eq!(f.exec_ctrl(OWNER_A, false, f.client_a, f.client_a, 0x0000_3d05, &mut p35), Some(status::OK.0));
+
+            let h_pin_suba = 0x5c00_4410u32;
+            let h_pin_subb = 0x5c00_4411u32;
+            for (parent, h) in [(sub_a, h_pin_suba), (sub_b, h_pin_subb)] {
+                let mut p36 = [0u8; 20];
+                gsp_wr_u32(&mut p36, 0, 74);
+                gsp_wr_u32(&mut p36, 4, 1);
+                gsp_wr_u32(&mut p36, 12, parent);
+                gsp_wr_u32(&mut p36, 16, h);
+                assert_eq!(f.exec_ctrl(OWNER_B, false, f.client_b, f.client_b, 0x0000_3d06, &mut p36), Some(status::OK.0));
+                let pub_pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                assert_eq!(f.node.server.share_resource(f.client_b, h, &pub_pol), status::OK);
+            }
+
+            // Track imported owns_os_ref sysmem under sub_a, dev1_b1, and client_b root.
+            let (h_sys_suba, tok_suba) = (0x5c00_4420u32, 0x4420_0000u64);
+            let (h_sys_deva, tok_deva) = (0x5c00_4421u32, 0x4421_0000u64);
+            let (h_sys_root, tok_root) = (0x5c00_4422u32, 0x4422_0000u64);
+            for (h, parent, tok) in [
+                (h_sys_suba, sub_a, tok_suba),
+                (h_sys_deva, dev1_b1, tok_deva),
+                (h_sys_root, f.client_b, tok_root),
+            ] {
+                assert!(routes.track_object(f.client_b, h, GPU1, 0x003e));
+                assert!(routes.track_memory(GspMemoryMeta {
+                    client: f.client_b,
+                    object: h,
+                    gpu_id: GPU1,
+                    class: 0x003e,
+                    is_video: false,
+                    gpu_cacheable: false,
+                    gsp_registered: false,
+                    pte_kind: 0,
+                    phys_or_token: tok,
+                    bar1_offset: 0,
+                    size: 0x1000,
+                    p2p_owner: 0,
+                    h_device: parent,
+                    os02_flags: 0,
+                    owns_os_ref: true,
+                    owns_vram_pin: false,
+                    read_only: false,
+                    is_vmm_import: true,
+                }));
+                let pub_pol = SharePolicy { target: 0, access_mask: 1, kind: 1, action: 0 };
+                assert_eq!(f.node.server.share_resource(f.client_b, h, &pub_pol), status::OK);
+            }
+
+            // 1. Direct 0x29 free of sub_a drops h_pin_suba + h_sys_suba and forgets their shares,
+            //    while keeping h_pin_subb, h_sys_deva, and h_sys_root alive.
+            super::tests::RELEASED.lock().unwrap().clear();
+            let mut top29 = [0u8; 0x10];
+            gsp_wr_u32(&mut top29, 0, f.client_b);
+            gsp_wr_u32(&mut top29, 4, dev1_b1);
+            gsp_wr_u32(&mut top29, 8, sub_a);
+            let call29 = Call { caller: caller_for(OWNER_B, false), escape: 0x29, control_node: true };
+            assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+            assert!(routes.lookup_memory(f.client_b, h_pin_suba).is_none());
+            assert!(routes.lookup_memory(f.client_b, h_sys_suba).is_none());
+            assert!(super::tests::RELEASED.lock().unwrap().contains(&tok_suba));
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_pin_suba, f.client_a));
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_sys_suba, f.client_a));
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 2);
+            assert!(routes.lookup_memory(f.client_b, h_pin_subb).is_some());
+            assert!(routes.lookup_memory(f.client_b, h_sys_deva).is_some());
+            assert!(routes.lookup_memory(f.client_b, h_sys_root).is_some());
+
+            // 2. Freeing dev1_b1 drops h_sys_deva (and forgets its share), while sibling device
+            //    dev1_b2 / sub_b VRAM pin AND root-parented h_sys_root stay completely intact!
+            super::tests::RELEASED.lock().unwrap().clear();
+            gsp_wr_u32(&mut top29, 4, f.client_b);
+            gsp_wr_u32(&mut top29, 8, dev1_b1);
+            assert_eq!(gsp_exec_free(&mut *f.node, &call29, routes, &mut top29), Some(0));
+            assert!(routes.lookup_memory(f.client_b, h_sys_deva).is_none());
+            assert!(super::tests::RELEASED.lock().unwrap().contains(&tok_deva));
+            assert!(!f.node.server.may_dup(&caller_for(OWNER_A, false), f.client_b, h_sys_deva, f.client_a));
+            assert_eq!((&*ptr::addr_of!(GSP_FB_ALLOC)).pin_count(GPU0, off), 2);
+            assert!(routes.lookup_memory(f.client_b, h_pin_subb).is_some());
+            assert!(routes.lookup_memory(f.client_b, h_sys_root).is_some());
+        }
+    }
+
+    #[test]
+    fn safety4_s5_c_ro_user_pinned_backstop_and_0x4e_vram_0x57_ro_guards() {
+        unsafe {
+            let mut f = Ga100P2pFixture::new(true, true);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+
+            // 1. Even if a route-only sysmem entry has read_only=false, C backstop
+            //    nv_rs_rmapi_os_token_is_read_only_user_pinned forces lookup_memory_writable=false
+            //    and UVM map_external rejects ReadWrite / forces Default to ReadOnly.
+            let h_ro_c = 0x5c00_5501u32;
+            let tok_ro_c = 0x5501_0000u64;
+            two_session_gr_tests::MOCK_USER_PINNED_RO_TOKEN.store(tok_ro_c, Ordering::SeqCst);
+            assert!(routes.track_object(f.client_b, h_ro_c, GPU1, 0x003e));
+            assert!(routes.track_memory(GspMemoryMeta {
+                client: f.client_b,
+                object: h_ro_c,
+                gpu_id: GPU1,
+                class: 0x003e,
+                is_video: false,
+                gpu_cacheable: false,
+                gsp_registered: false,
+                pte_kind: 0,
+                phys_or_token: tok_ro_c,
+                bar1_offset: 0,
+                size: 0x1000,
+                p2p_owner: 0,
+                h_device: DEV1_B,
+                os02_flags: 0,
+                owns_os_ref: true,
+                owns_vram_pin: false,
+                read_only: false,
+                is_vmm_import: true,
+            }));
+            assert!(!lookup_memory_writable(f.client_b, h_ro_c));
+            f.install_v2_tree(GPU1, f.client_b, VAS1_B);
+            uvm_map_fixture::FD_OWNER.store(OWNER_B, Ordering::SeqCst);
+            assert_eq!(
+                crate::uvm_node::test_map_external_with_type(
+                    f.client_b, VAS1_B, uvm_map_fixture::FD, h_ro_c, 0x4_0000_0000, 0x1000, 0, 2,
+                ),
+                nv_rs_core::uvm::status::INVALID_ACCESS_TYPE
+            );
+            assert_eq!(
+                crate::uvm_node::test_map_external_with_type(
+                    f.client_b, VAS1_B, uvm_map_fixture::FD, h_ro_c, 0x4_0000_0000, 0x1000, 0, 0,
+                ),
+                status::OK
+            );
+            let pte = crate::uvm_node::test_read_v2_pte(GPU1, f.client_b, VAS1_B, 0x4_0000_0000, 0x1000).unwrap();
+            assert_ne!(pte & nv_rs_core::uvm::mmu_v2::PTE_READ_ONLY_TRUE, 0);
+
+            // 2. 0x4e VRAM arm refuses WRITE_ONLY (flags & 3 == 2) on a read_only 0x40 handle.
+            let h_ro_vram = 0x5c00_5502u32;
+            let off_ro = f.alloc_vram(
+                f.client_a, OWNER_A, h_ro_vram, GPU0, DEV0_A, 0x20_0000, 0x20_0000,
+                UserBar1Placement::PreferBar1, true,
+            );
+            let mut ro_meta = routes.lookup_memory(f.client_a, h_ro_vram).unwrap();
+            ro_meta.read_only = true;
+            assert!(routes.track_memory(ro_meta));
+            let mut top4e = [0u8; 0x38];
+            gsp_wr_u32(&mut top4e, 0x00, f.client_a);
+            gsp_wr_u32(&mut top4e, 0x04, DEV0_A);
+            gsp_wr_u32(&mut top4e, 0x08, h_ro_vram);
+            gsp_wr_u64(&mut top4e, 0x18, 0x1000);
+            gsp_wr_u32(&mut top4e, 0x2c, 2); // NVOS33_FLAGS_ACCESS_WRITE_ONLY
+            gsp_wr_u32(&mut top4e, 0x30, 12);
+            let call4e = Call { caller: caller_for(OWNER_A, false), escape: 0x4e, control_node: true };
+            assert_eq!(gsp_exec_map_memory(&mut *f.node, &call4e, &mut top4e), Some(0));
+            assert_eq!(
+                gsp_rd_u32(&top4e, 0x28),
+                nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0
+            );
+
+            // 3. 0x57 peer DMA refuses WRITE_ONLY on read_only VRAM and forces Default to ReadOnly.
+            let vas1_a = 0x5c00_0902u32;
+            assert!(routes.track_object(f.client_a, vas1_a, GPU1, gsp_route::CLASS_FERMI_VASPACE_A));
+            f.install_v2_tree(GPU1, f.client_a, vas1_a);
+            let mut top57 = [0u8; 0x40];
+            gsp_wr_u32(&mut top57, 0x00, f.client_a);
+            gsp_wr_u32(&mut top57, 0x04, DEV1_A);
+            gsp_wr_u32(&mut top57, 0x08, vas1_a);
+            gsp_wr_u32(&mut top57, 0x0c, h_ro_vram);
+            gsp_wr_u64(&mut top57, 0x18, 0x20_0000);
+            gsp_wr_u32(&mut top57, 0x20, 2); // WRITE_ONLY
+            gsp_wr_u64(&mut top57, 0x30, 0x5_0000_0000);
+            let call57 = Call { caller: caller_for(OWNER_A, false), escape: 0x57, control_node: true };
+            let _ = gsp_exec_map_memory_dma_peer(&*f.node, routes, &call57, &mut top57, GPU1, ro_meta);
+            assert_eq!(
+                gsp_rd_u32(&top57, 0x38),
+                nv_rs_core::uvm::status::INVALID_ACCESS_TYPE.0
+            );
+            // Default (flags & 3 == 0) on owner-0 RM tree maps as ReadOnly (0xcf).
+            gsp_wr_u32(&mut top57, 0x20, 0); // Default
+            let _ = gsp_exec_map_memory_dma_peer(&*f.node, routes, &call57, &mut top57, GPU1, ro_meta);
+            assert_eq!(gsp_rd_u32(&top57, 0x38), status::OK.0);
+            let peer_pte = crate::uvm_node::test_read_v2_pte(GPU1, f.client_a, vas1_a, 0x5_0000_0000, 0x20_0000).unwrap();
+            assert_eq!(peer_pte & 0xff, 0xcf, "S5: 0x57 Default on read_only VRAM must write RO SYS_NONCOH PTE");
+            assert_eq!(
+                ((peer_pte >> 8) & 0x0000_00ff_ffff_ffff) << 12,
+                BAR1_PHYS_0 + off_ro
             );
         }
     }

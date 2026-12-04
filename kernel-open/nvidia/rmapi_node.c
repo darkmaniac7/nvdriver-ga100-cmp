@@ -1161,6 +1161,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 int nv_rs_rmapi_os_pages_phys(u64 token, u64 start_page, u64 *out_phys, u64 count);
 bool nv_rs_rmapi_os_pages_chunk_eligible(u64 token);
 bool nv_rs_rmapi_os_token_is_user_pinned(u64 token);
+bool nv_rs_rmapi_os_token_is_read_only_user_pinned(u64 token);
 u64 nv_rs_rmapi_caller_principal(void);
 bool nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_pages(u64 token);
@@ -3073,6 +3074,19 @@ bool nv_rs_rmapi_os_token_is_user_pinned(u64 token)
     pinned = alloc && alloc->user_pinned;
     spin_unlock(&nv_rs_rmapi_alloc_ht_lock);
     return pinned;
+}
+
+/* F3: reports whether `token` backs a read-only 0x71 user-pinned allocation. */
+bool nv_rs_rmapi_os_token_is_read_only_user_pinned(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool ro_pinned;
+
+    spin_lock(&nv_rs_rmapi_alloc_ht_lock);
+    alloc = nv_rs_rmapi_alloc_find_locked(token);
+    ro_pinned = alloc && alloc->user_pinned && !alloc->writable;
+    spin_unlock(&nv_rs_rmapi_alloc_ht_lock);
+    return ro_pinned;
 }
 
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */

@@ -1297,31 +1297,41 @@ impl GspRouteTable {
         n
     }
 
-    /// Removes every `owns_vram_pin` VRAM handle of `client` parented under `h_device` OR any
-    /// descendant `CLASS_SUBDEVICE` on `dev_gpu_id` (or matching `is_descendant_parent`), so
-    /// freeing `CLASS_DEVICE` drops imported VRAM pins and share grants at once (`F4`).
-    pub fn remove_device_vram_pins<F: Fn(u32) -> bool>(
+    /// Removes every `owns_vram_pin` VRAM handle of `client` parented under `h_device` or a
+    /// matching child `CLASS_SUBDEVICE`. `classify_parent(parent)` returns `Some(true)` for a
+    /// confirmed child of `h_device`, `Some(false)` for a known non-child (preserving handles
+    /// under sibling devices on the same GPU), or `None` to fall back to matching any
+    /// `CLASS_SUBDEVICE` routed on `dev_gpu_id`.
+    pub fn remove_device_vram_pins<F: Fn(u32) -> Option<bool>>(
         &mut self,
         client: u32,
         h_device: u32,
         dev_gpu_id: u32,
-        is_descendant_parent: F,
+        classify_parent: F,
         out_pins: &mut [(u32, u64)],
         out_objs: &mut [u32],
     ) -> usize {
         if client == 0 || h_device == 0 {
             return 0;
         }
-        const CLASS_SUBDEVICE: u32 = 0x0000_2080;
         let mut n = 0usize;
         let mut i = 0usize;
         while i < self.memories_hwm {
             let m = self.memories[i];
-            let parent_matches = m.h_device == h_device
-                || is_descendant_parent(m.h_device)
-                || (dev_gpu_id != 0
-                    && m.h_device != 0
-                    && self.lookup_object(client, m.h_device) == Some((dev_gpu_id, CLASS_SUBDEVICE)));
+            let parent_matches = if m.h_device == h_device {
+                true
+            } else if m.h_device == 0 {
+                false
+            } else {
+                match classify_parent(m.h_device) {
+                    Some(is_child) => is_child,
+                    None => {
+                        dev_gpu_id != 0
+                            && self.lookup_object(client, m.h_device)
+                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
+                    }
+                }
+            };
             if m.client == client && parent_matches && m.is_video && m.owns_vram_pin {
                 let obj = m.object;
                 if n < out_pins.len() && n < out_objs.len() {
@@ -1338,6 +1348,72 @@ impl GspRouteTable {
                     }
                     o += 1;
                 }
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Removes every route-only `owns_os_ref` host sysmem handle of `client` parented under
+    /// `h_device` (or a matching child `CLASS_SUBDEVICE`), invoking `on_removed(obj)` for each
+    /// removed handle so callers can drop RM share grants immediately and recording
+    /// `(gpu_id, token, gpu_cacheable)` into `out_sysmem` for post-flush page release.
+    /// Handles parented under the client root (`h_device == client`) are never matched.
+    pub fn remove_device_dup_sysmem<F, G>(
+        &mut self,
+        client: u32,
+        h_device: u32,
+        dev_gpu_id: u32,
+        classify_parent: F,
+        mut on_removed: G,
+        out_sysmem: &mut [(u32, u64, bool)],
+    ) -> usize
+    where
+        F: Fn(u32) -> Option<bool>,
+        G: FnMut(u32),
+    {
+        if client == 0 || h_device == 0 || h_device == client {
+            return 0;
+        }
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.memories_hwm {
+            let m = self.memories[i];
+            let parent_matches = if m.h_device == h_device {
+                true
+            } else if m.h_device == 0 || m.h_device == client {
+                false
+            } else {
+                match classify_parent(m.h_device) {
+                    Some(is_child) => is_child,
+                    None => {
+                        dev_gpu_id != 0
+                            && self.lookup_object(client, m.h_device)
+                                == Some((dev_gpu_id, CLASS_SUBDEVICE))
+                    }
+                }
+            };
+            if m.client == client
+                && parent_matches
+                && !m.is_video
+                && m.owns_os_ref
+                && m.phys_or_token != 0
+            {
+                let obj = m.object;
+                if n < out_sysmem.len() {
+                    out_sysmem[n] = (m.gpu_id, m.phys_or_token, m.gpu_cacheable);
+                    n += 1;
+                }
+                self.memories[i] = GspMemoryMeta::EMPTY;
+                let mut o = 0usize;
+                while o < self.objects_hwm {
+                    if self.objects[o].0 == client && self.objects[o].1 == obj {
+                        self.objects[o] = (0, 0, 0, 0);
+                        break;
+                    }
+                    o += 1;
+                }
+                on_removed(obj);
             }
             i += 1;
         }
