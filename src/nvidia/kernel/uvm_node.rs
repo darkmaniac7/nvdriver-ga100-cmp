@@ -183,6 +183,7 @@ enum PeerPteMode {
     Local,
     Mailbox(u8),
     Bar1P2pV2,
+    Bar1P2pV3(mmu_v3::Aperture),
 }
 
 /// Live count of cross-GPU peer VRAM `ext_maps` entries across all `PAGE_TREES` (R15).
@@ -1032,7 +1033,7 @@ impl SysmemPageTree {
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     fn alloc_raw_vid_pt_page_unzeroed(&mut self) -> Option<usize> {
-        if self.pt_session == 0 || self.dead || self.leaf_4k_sysmem {
+        if self.pt_session == 0 || self.dead || self.leaf_4k_sysmem() {
             return None;
         }
         let (phys, cpu) = pt_pool_alloc_unzeroed(self.gpu_id, self.pt_session)?;
@@ -1488,7 +1489,7 @@ impl SysmemPageTree {
                 let has_big_sibling = self.find_child(p0, i0, PT_LEVEL_PTE_64K).is_some();
                 let (child_phys, child_is_video) =
                     self.attach_raw_pt_page_ref(pt_idx, p0, i0, PT_LEVEL_PTE_4K);
-                let pde_vol = self.pt_mode.pde_is_volatile(child_is_video);
+                let pde_vol = self.pt_mode().pde_is_volatile(child_is_video);
                 let pde = if self.mmu_v3 {
                     mmu_v3::make_dual_pde_small_vol(child_phys, child_is_video, pde_vol)
                 } else {
@@ -1525,7 +1526,7 @@ impl SysmemPageTree {
             || !pt_page.is_video.get()
             || self.pt_session == 0
             || self.dead
-            || self.leaf_4k_sysmem
+            || self.leaf_4k_sysmem()
         {
             return false;
         }
@@ -1973,7 +1974,7 @@ impl SysmemPageTree {
         if nv_rs_core::gpu::ce_pt_channel::should_use_ce_pt(ptes.len())
             && self.pt_session != 0
             && !self.dead
-            && !self.leaf_4k_sysmem
+            && !self.leaf_4k_sysmem()
             && crate::ce_pt::is_ready(self.gpu_id, self.pt_session)
         {
             match self.try_stage_ce_pt_write_4k(p0, i0, start_slot, ptes) {
@@ -2148,6 +2149,66 @@ impl SysmemPageTree {
     /// Returns `true` if any live leaf PTE (`512M`, `2M`, `64K`, or `4K`) already exists in
     /// `[base_va, base_va + length)` in this MMU V2 (GA100) tree (R10 overlap guard).
     #[cfg(test)]
+    fn has_live_pte_in_range_mmu_v3(&self, base: u64, length: u64) -> bool {
+        if !self.active || self.dead || !self.mmu_v3 || length == 0 {
+            return false;
+        }
+        let slice = self.pages.as_slice();
+        let mut cur = 0u64;
+        while cur < length {
+            let va = base + cur;
+            let rem = length - cur;
+            let (i4, i3, i2, i1, i0, ip4k) = self.va_indices(va);
+            let Some(p3) = self.find_pde3(i4) else {
+                let step = (1u64 << 56) - (va & ((1u64 << 56) - 1));
+                cur += rem.min(step);
+                continue;
+            };
+            let Some(p2) = self.find_child(p3, i3, PT_LEVEL_PDE2) else {
+                let step = (1u64 << 47) - (va & ((1u64 << 47) - 1));
+                cur += rem.min(step);
+                continue;
+            };
+            let Some(p1) = self.find_child(p2, i2, PT_LEVEL_PDE1) else {
+                let step = (1u64 << 38) - (va & ((1u64 << 38) - 1));
+                cur += rem.min(step);
+                continue;
+            };
+            if slice[p1].mask_has_bit(usize::from(i1)) {
+                return true;
+            }
+            let Some(p0) = self.find_child(p1, i1, PT_LEVEL_PDE0) else {
+                let step = PAGE_512M - (va & (PAGE_512M - 1));
+                cur += rem.min(step);
+                continue;
+            };
+            let start_slot = usize::from(ip4k);
+            let slots_in_leaf = 512 - start_slot;
+            let rem_pages = (rem / PAGE_4K) as usize;
+            let chunk_pages = rem_pages.min(slots_in_leaf);
+            if chunk_pages == 0 {
+                break;
+            }
+            if slice[p0].mask_has_bit(usize::from(i0)) {
+                return true;
+            }
+            if let Some(big_pt) = self.find_child(p0, i0, PT_LEVEL_PTE_64K) {
+                let first_big = start_slot >> 4;
+                let last_big = (start_slot + chunk_pages - 1) >> 4;
+                if slice[big_pt].mask_any_in_range(first_big, last_big - first_big + 1) {
+                    return true;
+                }
+            }
+            if let Some(pt) = self.find_child(p0, i0, PT_LEVEL_PTE_4K) {
+                if slice[pt].mask_any_in_range(start_slot, chunk_pages) {
+                    return true;
+                }
+            }
+            cur += (chunk_pages as u64) * PAGE_4K;
+        }
+        false
+    }
+
     fn has_live_pte_in_range_mmu_v2(&self, base_va: u64, length: u64) -> bool {
         if !self.active || self.dead || self.mmu_v3 || length == 0 {
             return false;
@@ -2232,6 +2293,7 @@ impl SysmemPageTree {
             let allow_512m = match peer_mode {
                 PeerPteMode::Local => self.supports_512m,
                 PeerPteMode::Bar1P2pV2 => !self.mmu_v3 && self.supports_512m,
+                PeerPteMode::Bar1P2pV3(_) => self.mmu_v3 && self.supports_512m,
                 PeerPteMode::Mailbox(_) => false,
             };
             if is_video
@@ -2243,6 +2305,9 @@ impl SysmemPageTree {
                 let pte = match peer_mode {
                     PeerPteMode::Local => self.encode_pte_512m(phys, true, prot, cached, kind),
                     PeerPteMode::Bar1P2pV2 => mmu_v2::make_pte_bar1_p2p_512m_kind(phys, prot, kind),
+                    PeerPteMode::Bar1P2pV3(ap) => {
+                        mmu_v3::make_pte_bar1_p2p_512m_kind(phys, ap, prot, kind)
+                    }
                     PeerPteMode::Mailbox(_) => unreachable!(),
                 };
                 match self.write_pte_512m(va, pte) {
@@ -2274,6 +2339,9 @@ impl SysmemPageTree {
                         self.encode_pte_peer_2m(phys, peer_id, prot, cached, kind)
                     }
                     PeerPteMode::Bar1P2pV2 => mmu_v2::make_pte_bar1_p2p_2m_kind(phys, prot, kind),
+                    PeerPteMode::Bar1P2pV3(ap) => {
+                        mmu_v3::make_pte_bar1_p2p_2m_kind(phys, ap, prot, kind)
+                    }
                 };
                 match self.write_pte_2m(va, pte) {
                     HugeMapResult::Mapped => {
@@ -2316,6 +2384,13 @@ impl SysmemPageTree {
                         while i < chunk_64k {
                             let p = phys + (i as u64) * PAGE_64K;
                             batch_buf[i] = mmu_v2::make_pte_bar1_p2p_64k_kind(p, prot, kind);
+                            i += 1;
+                        }
+                    }
+                    PeerPteMode::Bar1P2pV3(ap) => {
+                        while i < chunk_64k {
+                            let p = phys + (i as u64) * PAGE_64K;
+                            batch_buf[i] = mmu_v3::make_pte_bar1_p2p_64k_kind(p, ap, prot, kind);
                             i += 1;
                         }
                     }
@@ -2372,6 +2447,13 @@ impl SysmemPageTree {
                     while i < chunk_pages {
                         let p = phys + (i as u64) * PAGE_4K;
                         batch_buf[i] = mmu_v2::make_pte_bar1_p2p_4k_kind(p, prot, kind);
+                        i += 1;
+                    }
+                }
+                PeerPteMode::Bar1P2pV3(ap) => {
+                    while i < chunk_pages {
+                        let p = phys + (i as u64) * PAGE_4K;
+                        batch_buf[i] = mmu_v3::make_pte_bar1_p2p_4k_kind(p, ap, prot, kind);
                         i += 1;
                     }
                 }
@@ -5049,9 +5131,6 @@ impl Backend for KernelUvmBackend {
                     dst_usable_fb_bytes,
                     atomic_supported,
                 }) => {
-                    if tree.mmu_v3 {
-                        return Ok(status::NOT_SUPPORTED);
-                    }
                     let Some(dma_start) = rmapi_node::PeerTransport::validate_bar1_range(
                         dst_bar1_dma_base,
                         dst_bar1_bytes,
@@ -5070,7 +5149,14 @@ impl Backend for KernelUvmBackend {
                         }
                         return Ok(status::INVALID_ARGUMENT);
                     };
-                    (PeerPteMode::Bar1P2pV2, dma_start, atomic_supported)
+                    let mode = if tree.mmu_v3 {
+                        let fam = unsafe { rmapi_node::gpu_arch_family(tree.gpu_id) }
+                            .unwrap_or(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+                        PeerPteMode::Bar1P2pV3(mmu_v3::bar1_p2p_aperture(fam))
+                    } else {
+                        PeerPteMode::Bar1P2pV2
+                    };
+                    (mode, dma_start, atomic_supported)
                 }
                 None => return Ok(status::INVALID_STATE),
             }
@@ -6380,15 +6466,25 @@ pub(crate) unsafe fn map_bar1_p2p_dma_range(
     let Some(tree) = find_gsp_tree_for_vaspace_mut(gpu_id, client, h_vaspace) else {
         return Err(status::OBJECT_NOT_FOUND);
     };
-    if tree.mmu_v3 {
-        return Err(status::NOT_SUPPORTED);
-    }
     // R10: never scribble cross-GPU 0x57 PTEs into a /dev/nvidia-rs-uvm managed VA space.
     if tree.owner != 0 {
         return Err(status::NOT_SUPPORTED);
     }
+    let (has_live, mode, kind) = if tree.mmu_v3 {
+        (
+            tree.has_live_pte_in_range_mmu_v3(va, length),
+            PeerPteMode::Bar1P2pV3(mmu_v3::Aperture::SystemNonCoherent),
+            mmu_v3::PTE_KIND_GENERIC_MEMORY,
+        )
+    } else {
+        (
+            tree.has_live_pte_in_range_mmu_v2(va, length),
+            PeerPteMode::Bar1P2pV2,
+            mmu_v2::PTE_KIND_GENERIC_MEMORY_TURING,
+        )
+    };
     // R10: refuse to silently overwrite any existing live leaf PTE in [va, va + length).
-    if tree.has_live_pte_in_range_mmu_v2(va, length) {
+    if has_live {
         return Err(status::STATE_IN_USE);
     }
     let ok = tree.map_contig_range(
@@ -6396,10 +6492,10 @@ pub(crate) unsafe fn map_bar1_p2p_dma_range(
         peer_dma_phys,
         length,
         true,
-        PeerPteMode::Bar1P2pV2,
+        mode,
         prot,
         false,
-        mmu_v2::PTE_KIND_GENERIC_MEMORY_TURING,
+        kind,
     );
     if !ok {
         let _ = tree.flush_tlb();
@@ -8275,6 +8371,17 @@ mod tests {
         let pt4 = p0.and_then(|p| t.find_child(p, i0, PT_LEVEL_PTE_4K));
         let pt64 = p0.and_then(|p| t.find_child(p, i0, PT_LEVEL_PTE_64K));
         [p2, p1, p0, pt4, pt64]
+    }
+
+    fn walk_v3(t: &SysmemPageTree, va: u64) -> [Option<usize>; 6] {
+        let (i4, i3, i2, i1, i0, _ip) = mmu_v3::va_indices_4k(va);
+        let p3 = t.find_pde3(i4);
+        let p2 = p3.and_then(|p| t.find_child(p, i3, PT_LEVEL_PDE2));
+        let p1 = p2.and_then(|p| t.find_child(p, i2, PT_LEVEL_PDE1));
+        let p0 = p1.and_then(|p| t.find_child(p, i1, PT_LEVEL_PDE0));
+        let pt4 = p0.and_then(|p| t.find_child(p, i0, PT_LEVEL_PTE_4K));
+        let pt64 = p0.and_then(|p| t.find_child(p, i0, PT_LEVEL_PTE_64K));
+        [p3, p2, p1, p0, pt4, pt64]
     }
 
     /// A UVM channel mapping holds a reference on the client-managed
@@ -12159,24 +12266,6 @@ u32 nv_rs_rmapi_os_alloc_pages(")
         let size = nv_rs_uvm_file_size();
         assert!(size <= 4 * 1024 * 1024, "UvmFile is {size} bytes");
     }
-}
-
-#[cfg(all(test, not(nv_rs_edu_guest)))]
-pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, root_cpu: usize) {
-    let tree = unsafe { &mut *ptr::addr_of_mut!(SCRUB_PAGE_TREES[slot]) };
-    tree.active = true;
-    tree.gpu_id = gpu_id;
-    tree.root_phys = root_phys;
-    let root_page = PtPage::new(root_phys, root_cpu as *mut c_void, u32::MAX, 0, 0, false);
-    assert!(tree.pages.push(root_page).is_some());
-    assert!(tree.record_ext_map(ExternalMapRef {
-        base: 0x40_0000,
-        length: 0x1_0000,
-        is_video: true,
-        gpu_cached: false,
-        gpu_id,
-        backing: 0xdd01,
-    }));
 
     // ---- Plan 2.3 (uvm_pt_ce_write) end-to-end kernel host tests ----
 
@@ -14111,4 +14200,87 @@ pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, 
         crate::ce_pt::test_hooks::clear_all_for_test(0);
         crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
     }
+
+    #[test]
+    fn mmu_v3_bar1_p2p_maps_512m_2m_64k_4k_sys_coh_ptes() {
+        let _g = RealPtGuard::start();
+        let mut t = SysmemPageTree::new();
+        assert!(t.init(0x77b2, 0x0100, 1, PtVidmemMode::Off));
+        t.mmu_v3 = true;
+        t.supports_512m = true;
+        let peer_bar1 = 0x1f80_0000_0000u64;
+        let kind = mmu_v3::PTE_KIND_GENERIC_MEMORY;
+
+        // 512 MiB leaf
+        let va_512m = 0x4_0000_0000u64;
+        assert!(t.map_contig_range(
+            va_512m,
+            peer_bar1,
+            PAGE_512M,
+            true,
+            PeerPteMode::Bar1P2pV3(mmu_v3::Aperture::SystemCoherent),
+            Protection::ReadWriteAtomic,
+            false,
+            kind,
+        ));
+        assert!(t.has_live_pte_in_range_mmu_v3(va_512m, PAGE_512M));
+        let (_, _, _, i1, _, _) = mmu_v3::va_indices_4k(va_512m);
+        let pde1_idx = walk_v3(&t, va_512m)[2].expect("PDE1 table");
+        assert_eq!(
+            t.pages.as_slice()[pde1_idx].read64(u32::from(i1) * 8),
+            mmu_v3::make_pte_bar1_p2p_512m_kind(
+                peer_bar1,
+                mmu_v3::Aperture::SystemCoherent,
+                Protection::ReadWriteAtomic,
+                kind,
+            )
+        );
+
+        // 2M + 64K + 4K mixed
+        let va_mix = 0x5_0000_0000u64;
+        let pa_mix = peer_bar1 + (4u64 << 30);
+        assert!(t.map_contig_range(
+            va_mix,
+            pa_mix,
+            PAGE_2M + PAGE_64K + PAGE_4K,
+            true,
+            PeerPteMode::Bar1P2pV3(mmu_v3::Aperture::SystemCoherent),
+            Protection::ReadWrite,
+            false,
+            kind,
+        ));
+        let (_, _, _, _, i0_2m, _) = mmu_v3::va_indices_4k(va_mix);
+        let pde0_idx = walk_v3(&t, va_mix)[3].expect("PDE0 table");
+        assert_eq!(
+            t.pages.as_slice()[pde0_idx].read64(u32::from(i0_2m) * 16),
+            mmu_v3::make_pte_bar1_p2p_2m_kind(
+                pa_mix,
+                mmu_v3::Aperture::SystemCoherent,
+                Protection::ReadWrite,
+                kind,
+            )
+        );
+        t.unmap_range(va_512m, PAGE_512M);
+        t.unmap_range(va_mix, PAGE_2M + PAGE_64K + PAGE_4K);
+        assert!(!t.has_live_pte_in_range_mmu_v3(va_512m, PAGE_512M));
+        assert!(!t.has_live_pte_in_range_mmu_v3(va_mix, PAGE_2M + PAGE_64K + PAGE_4K));
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_install_scrub_tree(slot: usize, gpu_id: u32, root_phys: u64, root_cpu: usize) {
+    let tree = unsafe { &mut *ptr::addr_of_mut!(SCRUB_PAGE_TREES[slot]) };
+    tree.active = true;
+    tree.gpu_id = gpu_id;
+    tree.root_phys = root_phys;
+    let root_page = PtPage::new(root_phys, root_cpu as *mut c_void, u32::MAX, 0, 0, false);
+    assert!(tree.pages.push(root_page).is_some());
+    assert!(tree.record_ext_map(ExternalMapRef {
+        base: 0x40_0000,
+        length: 0x1_0000,
+        is_video: true,
+        gpu_cached: false,
+        gpu_id,
+        backing: 0xdd01,
+    }));
 }

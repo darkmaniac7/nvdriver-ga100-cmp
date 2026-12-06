@@ -484,6 +484,12 @@ MODULE_PARM_DESC(ga100_bar1_p2p,
     "Opt-in native GA100 static 1:1 BAR1 PCIe P2P on bare-metal AMD Family 17h/19h/1Ah host bridge (SYS_NONCOH, default: 0)");
 bool nv_rs_ga100_bar1_p2p(void) { return ga100_bar1_p2p; }
 
+static bool gb202_bar1_p2p = false;
+module_param(gb202_bar1_p2p, bool, 0444);
+MODULE_PARM_DESC(gb202_bar1_p2p,
+    "Opt-in native Blackwell (GB202) static 1:1 BAR1 PCIe P2P on verified VMware/AMD or AMD EPYC hosts (default: 0)");
+bool nv_rs_gb202_bar1_p2p(void) { return gb202_bar1_p2p; }
+
 static bool gsp_vmm_ipc = false;
 module_param(gsp_vmm_ipc, bool, 0444);
 MODULE_PARM_DESC(gsp_vmm_ipc,
@@ -521,6 +527,10 @@ void nv_rs_ga100_p2p_log(u32 event_code, u16 vendor, u16 device)
         break;
     case 7: /* InfoAmdEpycStaticBar1P2pEnabled */
         pr_info("nvidia_rs: GA100 static BAR1 P2P enabled on bare-metal AMD Family 17h/19h/1Ah host bridge (%04x:%04x)\n",
+                vendor, device);
+        break;
+    case 8: /* InfoVmwareAmdBar1P2pEnabled */
+        pr_info("nvidia_rs: GB202 static BAR1 P2P enabled on verified VMware/AMD passthrough (%04x:%04x)\n",
                 vendor, device);
         break;
     default:

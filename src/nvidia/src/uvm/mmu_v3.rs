@@ -346,6 +346,93 @@ pub const fn make_pte_256g_kind(
     make_pte_4k_kind(phys & !(PAGE_256G - 1), is_video, prot, cached, kind)
 }
 
+/// Returns the MMU V3 system aperture required for Static 1:1 BAR1 P2P leaf PTEs:
+/// Blackwell (`GB1XX`, `GB2XX`, `Rubin`) uses `Aperture::SystemCoherent` (`2`);
+/// Hopper (`GH100`) and earlier BAR1 P2P paths use `Aperture::SystemNonCoherent` (`3`).
+#[inline]
+pub const fn bar1_p2p_aperture(family: crate::gpu::chip_arch::ArchFamily) -> Aperture {
+    match family {
+        crate::gpu::chip_arch::ArchFamily::Blackwell1
+        | crate::gpu::chip_arch::ArchFamily::Blackwell2
+        | crate::gpu::chip_arch::ArchFamily::Rubin => Aperture::SystemCoherent,
+        _ => Aperture::SystemNonCoherent,
+    }
+}
+
+/// Normalizes a BAR1 P2P aperture to a system aperture (`SystemCoherent` or `SystemNonCoherent`)
+/// so a Static BAR1 P2P PTE can never encode `Aperture::Peer` or a non-zero `PEER_ID`.
+#[inline]
+const fn sanitize_bar1_p2p_aperture(aperture: Aperture) -> Aperture {
+    match aperture {
+        Aperture::SystemCoherent => Aperture::SystemCoherent,
+        _ => Aperture::SystemNonCoherent,
+    }
+}
+
+/// Demotes `ReadWriteAtomic` to `ReadWrite` (`NO_ATOMIC`) for PCIe BAR1 P2P PTEs.
+#[inline]
+const fn sanitize_bar1_p2p_prot(prot: Protection) -> Protection {
+    match prot {
+        Protection::ReadOnly => Protection::ReadOnly,
+        Protection::ReadWrite | Protection::ReadWriteAtomic => Protection::ReadWrite,
+    }
+}
+
+/// 4 KiB Static BAR1 P2P leaf PTE (`PTE_4K` at depth 5):
+/// `APERTURE = SystemCoherent` (GB1XX+/GB2XX UVM) or `SystemNonCoherent` (GH100 / 0x57),
+/// `VOL=1` (`cached=false`), `ACD` (`access_counters_enabled=false`, matching stock RM builders
+/// `nv_gpu_ops.c:3638-3639, 4019-4022`), `NO_ATOMIC` (deliberate safe deviation on .54 where
+/// PCIe AtomicOps are masked), `PEER_ID=0`, full 52-bit peer BAR1 GPA/DMA address.
+#[inline]
+pub const fn make_pte_bar1_p2p_4k_kind(
+    dma_addr: u64,
+    aperture: Aperture,
+    prot: Protection,
+    kind: u64,
+) -> u64 {
+    make_pte_kind(
+        sanitize_bar1_p2p_aperture(aperture),
+        dma_addr & !(PAGE_4K - 1),
+        sanitize_bar1_p2p_prot(prot),
+        false,
+        false,
+        kind,
+    )
+}
+
+/// 64 KiB Static BAR1 P2P BIG leaf PTE (`PTE_64K` at depth 5, aligned to 64 KiB).
+#[inline]
+pub const fn make_pte_bar1_p2p_64k_kind(
+    dma_addr: u64,
+    aperture: Aperture,
+    prot: Protection,
+    kind: u64,
+) -> u64 {
+    make_pte_bar1_p2p_4k_kind(dma_addr & !(PAGE_64K - 1), aperture, prot, kind)
+}
+
+/// 2 MiB Static BAR1 P2P leaf PTE (`PDE0` low 64 bits at depth 4 with `IS_PTE=1`, aligned to 2 MiB).
+#[inline]
+pub const fn make_pte_bar1_p2p_2m_kind(
+    dma_addr: u64,
+    aperture: Aperture,
+    prot: Protection,
+    kind: u64,
+) -> u64 {
+    make_pte_bar1_p2p_4k_kind(dma_addr & !(PAGE_2M - 1), aperture, prot, kind)
+}
+
+/// 512 MiB Static BAR1 P2P HUGE leaf PTE (`PDE1` at depth 3 with `IS_PTE=1`, aligned to 512 MiB).
+#[inline]
+pub const fn make_pte_bar1_p2p_512m_kind(
+    dma_addr: u64,
+    aperture: Aperture,
+    prot: Protection,
+    kind: u64,
+) -> u64 {
+    make_pte_bar1_p2p_4k_kind(dma_addr & !(PAGE_512M - 1), aperture, prot, kind)
+}
+
 /// Exact `make_sked_reflected_pte_hopper` (`uvm_hopper_mmu.c:220-231`):
 /// `VALID=1 | APERTURE=SYS_NON_COHERENT(3) | PCF=REGULAR_RW_ATOMIC_UNCACHED_ACE(1) | KIND=SMSKED_MESSAGE(0xf)`.
 #[inline]
@@ -1040,5 +1127,111 @@ mod tests {
         assert_eq!(gv100.va_bits, 49);
         assert_eq!(gv100.default_pte_kind, 0);
         assert!(!gv100.uses_mmu_v3());
+    }
+
+    #[test]
+    fn bar1_p2p_pte_layouts_encode_gb202_sys_coh_and_gh100_sys_ncoh() {
+        use crate::gpu::chip_arch::ArchFamily;
+
+        assert_eq!(bar1_p2p_aperture(ArchFamily::Blackwell2), Aperture::SystemCoherent);
+        assert_eq!(bar1_p2p_aperture(ArchFamily::Blackwell1), Aperture::SystemCoherent);
+        assert_eq!(bar1_p2p_aperture(ArchFamily::Rubin), Aperture::SystemCoherent);
+        assert_eq!(bar1_p2p_aperture(ArchFamily::Hopper), Aperture::SystemNonCoherent);
+
+        // Exact .54 ESXi GB202 128 GiB BAR1 GPAs: GPU0 0x1fc0_0000_0000, GPU2 0x1f80_0000_0000.
+        let gpu0_bar1 = 0x1fc0_0000_0000u64;
+        let gpu2_bar1 = 0x1f80_0000_0000u64;
+        let gpu2_plus_4g = gpu2_bar1 + (4u64 << 30); // 0x1f81_0000_0000
+
+        // Concrete .54 example: VALID=1, AP=SYS_COH(2), PCF=RW_NO_ATOMIC_UNCACHED_ACD(0x19),
+        // KIND=GENERIC_MEMORY(0x6), PEER_ID=0 -> low 12 bits = 0x6cd.
+        let pte_4k = make_pte_bar1_p2p_4k_kind(
+            gpu2_plus_4g,
+            bar1_p2p_aperture(ArchFamily::Blackwell2),
+            Protection::ReadWriteAtomic, // must demote to NO_ATOMIC
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_4k, 0x0000_1f81_0000_06cd);
+        assert_eq!(pte_4k & 1, 1);
+        assert_eq!((pte_4k >> 1) & 0x3, 2); // SystemCoherent
+        assert_eq!((pte_4k >> 3) & 0x1f, PTE_PCF_REGULAR_RW_NO_ATOMIC_UNCACHED_ACD);
+        assert_eq!((pte_4k >> 8) & 0xf, PTE_KIND_GENERIC_MEMORY);
+        assert_eq!((pte_4k >> 12) & ADDR_4K_MASK, gpu2_plus_4g >> 12);
+        assert_eq!(pte_4k >> 61, 0); // PEER_ID = 0
+
+        // ReadOnly uses RO_NO_ATOMIC_UNCACHED_ACD (0x1d) -> low 12 bits = 0x6ed.
+        let pte_ro = make_pte_bar1_p2p_4k_kind(
+            gpu0_bar1 + 0x2000,
+            Aperture::SystemCoherent,
+            Protection::ReadOnly,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_ro, 0x0000_1fc0_0000_26ed);
+        assert_eq!((pte_ro >> 3) & 0x1f, PTE_PCF_REGULAR_RO_NO_ATOMIC_UNCACHED_ACD);
+        assert_eq!(pte_ro >> 61, 0);
+
+        // GH100 / 0x57 uses SystemNonCoherent (3 << 1 = 0x6) -> RW 0x6cf, RO 0x6ef.
+        let pte_gh100 = make_pte_bar1_p2p_4k_kind(
+            gpu2_plus_4g,
+            bar1_p2p_aperture(ArchFamily::Hopper),
+            Protection::ReadWrite,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_gh100, 0x0000_1f81_0000_06cf);
+        assert_eq!((pte_gh100 >> 1) & 0x3, 3); // SystemNonCoherent
+        assert_eq!(pte_gh100 >> 61, 0);
+        let pte_gh100_ro = make_pte_bar1_p2p_4k_kind(
+            gpu2_plus_4g,
+            Aperture::SystemNonCoherent,
+            Protection::ReadOnly,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_gh100_ro, 0x0000_1f81_0000_06ef);
+
+        // 64K, 2M, and 512M encoders align down and preserve 52-bit GPA bits [51:12].
+        let pte_64k = make_pte_bar1_p2p_64k_kind(
+            gpu0_bar1 + 0x0003_ffff,
+            Aperture::SystemCoherent,
+            Protection::ReadWrite,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_64k, (gpu0_bar1 + 0x0003_0000) | 0x6cd);
+
+        let pte_2m = make_pte_bar1_p2p_2m_kind(
+            gpu2_bar1 + 0x003f_ffff,
+            Aperture::SystemCoherent,
+            Protection::ReadWriteAtomic,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_2m, (gpu2_bar1 + 0x0020_0000) | 0x6cd);
+
+        let pte_512m = make_pte_bar1_p2p_512m_kind(
+            gpu2_bar1 + 0x3fff_ffff,
+            Aperture::SystemCoherent,
+            Protection::ReadWrite,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(pte_512m, (gpu2_bar1 + 0x2000_0000) | 0x6cd);
+
+        // Maximum 52-bit GPA (0x000f_ffff_e000_0000) survives intact with PEER_ID=0.
+        let max_52_512m = 0x000f_ffff_e000_0000u64;
+        let pte_max = make_pte_bar1_p2p_512m_kind(
+            max_52_512m,
+            Aperture::SystemCoherent,
+            Protection::ReadWrite,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!((pte_max >> 12) & ADDR_4K_MASK, max_52_512m >> 12);
+        assert_eq!(pte_max >> 61, 0);
+
+        // Defensive guard: Aperture::Peer(_) or Aperture::Video cannot sneak into BAR1 P2P PTE.
+        let pte_sanitized = make_pte_bar1_p2p_4k_kind(
+            gpu2_bar1,
+            Aperture::Peer(5),
+            Protection::ReadWrite,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!((pte_sanitized >> 1) & 0x3, 3);
+        assert_eq!(pte_sanitized >> 61, 0);
     }
 }

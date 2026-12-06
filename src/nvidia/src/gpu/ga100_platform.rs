@@ -3016,6 +3016,15 @@ pub const HV_TYPE_VMWARE: u8 = 1;
 pub const HV_TYPE_HYPERV: u8 = 2;
 pub const HV_TYPE_KVM: u8 = 3;
 pub const HV_TYPE_UNKNOWN: u8 = 4;
+/// VMware virtualized 440BX host bridge (`8086:7190`, subsystem vendor `0x15ad`).
+pub const PCI_DEV_INTEL_440BX_HOST: u16 = 0x7190;
+pub const PCI_VENDOR_VMWARE: u16 = 0x15ad;
+/// x86 CPUID vendor tags captured by `pci_adapter.c` (`nv_rs_p2p_topo.cpu_vendor`).
+pub const CPU_VENDOR_UNKNOWN: u8 = 0;
+pub const CPU_VENDOR_AMD: u8 = 1;
+pub const CPU_VENDOR_INTEL: u8 = 2;
+/// Minimum AMD Zen / EPYC CPUID family (`0x17` = Zen/Zen2, `0x19` = Zen3/Milan/Zen4, `0x1a` = Zen5).
+pub const AMD_ZEN_MIN_FAMILY: u16 = 0x17;
 
 /// Explicit `ga100_p2p_policy` module parameter selector.
 #[repr(u32)]
@@ -3096,6 +3105,8 @@ pub enum IommuMode {
 pub struct P2pTopologyInfo {
     /// Host bridge (`00:00.0`, `PCI_CLASS_BRIDGE_HOST`).
     pub host_bridge: PciId,
+    /// Host bridge subsystem vendor ID (e.g. `0x15ad` for VMware virtual chipset).
+    pub host_subvendor: u16,
     /// Upstream PCIe Root Port of GPU A (`pcie_find_root_port(pdev_a)`).
     pub gpu_a_root_port: Option<PciId>,
     /// Upstream PCIe Root Port of GPU B (`pcie_find_root_port(pdev_b)`).
@@ -3108,10 +3119,34 @@ pub struct P2pTopologyInfo {
     pub non_root_acs_redirect: bool,
     /// Active IOMMU mode.
     pub iommu_mode: IommuMode,
+    /// CPUID vendor (`CPU_VENDOR_AMD`, `CPU_VENDOR_INTEL`, or `CPU_VENDOR_UNKNOWN`).
+    pub cpu_vendor: u8,
+    /// CPUID x86 family (`0x19` for AMD EPYC Milan/Zen 3).
+    pub cpu_family: u16,
     /// CPUID hypervisor type (`HV_TYPE_UNKNOWN = 4` when bare metal or unknown signature).
     pub hypervisor_type: u8,
     /// True whenever `X86_FEATURE_HYPERVISOR` is set, even if the signature is unknown (`N4`).
     pub hypervisor_present: bool,
+    /// True when both GPUs in the pair have active 1:1 physical static BAR1 mappings.
+    pub static_bar1_ready: bool,
+}
+
+impl P2pTopologyInfo {
+    pub const EMPTY: Self = Self {
+        host_bridge: PciId::new(0, 0),
+        host_subvendor: 0,
+        gpu_a_root_port: None,
+        gpu_b_root_port: None,
+        common_pcie_switch: false,
+        acs_redirect_enabled: false,
+        non_root_acs_redirect: false,
+        iommu_mode: IommuMode::StrictTranslating,
+        cpu_vendor: CPU_VENDOR_UNKNOWN,
+        cpu_family: 0,
+        hypervisor_type: HV_TYPE_UNKNOWN,
+        hypervisor_present: false,
+        static_bar1_ready: false,
+    };
 }
 
 /// Reason why PCIe P2P was permitted.
@@ -3122,6 +3157,9 @@ pub enum P2pAllowReason {
     /// Verified bare-metal AMD EPYC server (`1022:1480`/`14a4`/`153a`) static 1:1 BAR1 P2P
     /// (`ga100_bar1_p2p=1`, non-translating IOMMU; ACS redirect on EPYC root ports allowed).
     AmdEpycStaticBar1,
+    /// Verified VMware/AMD Zen passthrough (`8086:7190` subsys `0x15ad`, `AuthenticAMD`
+    /// family >= `0x17`, no guest vIOMMU, ACS off) static 1:1 BAR1 P2P (`gb202_bar1_p2p=1`).
+    VmwareAmdPassthroughBar1,
     /// Both GPUs share a common PCIe switch with ACS disabled and non-translating IOMMU.
     CommonPcieSwitch,
     /// Non-blocklisted host bridge permitted by `Ga100P2pPolicyMode::UnsafeForceAll`.
@@ -3151,6 +3189,8 @@ pub enum P2pDenyReason {
     /// (`ArchFamily::has_reviewed_p2p_path`: GV100 only), or its chip is unknown. No module
     /// parameter overrides it.
     NoReviewedP2pPath,
+    /// Static 1:1 physical BAR1 mapping is not ready on one or both GPUs.
+    StaticBar1NotReady,
 }
 
 /// Structured kernel log event emitted by the C shim (`pr_warn` / `pr_info`).
@@ -3169,6 +3209,8 @@ pub enum P2pLogEvent {
     InfoP2pEnabled,
     /// Emit `pr_info`: GA100 static BAR1 P2P enabled on verified bare-metal AMD EPYC.
     InfoAmdEpycStaticBar1P2pEnabled,
+    /// Emit `pr_info`: GB202 static BAR1 P2P enabled on verified VMware/AMD passthrough.
+    InfoVmwareAmdBar1P2pEnabled,
 }
 
 /// Decision returned by [`HostBridgeP2pPolicy::evaluate`].
@@ -3196,7 +3238,8 @@ impl P2pDecision {
             *self,
             Self::Allow {
                 allow_bar1_p2p: true,
-                reason: P2pAllowReason::AmdEpycStaticBar1,
+                reason: P2pAllowReason::AmdEpycStaticBar1
+                    | P2pAllowReason::VmwareAmdPassthroughBar1,
                 ..
             }
         )
@@ -3207,7 +3250,8 @@ impl P2pDecision {
         match *self {
             Self::Allow {
                 allow_bar1_p2p: true,
-                reason: P2pAllowReason::AmdEpycStaticBar1,
+                reason: P2pAllowReason::AmdEpycStaticBar1
+                    | P2pAllowReason::VmwareAmdPassthroughBar1,
                 ..
             } => RM_P2P_CAPS_STATIC_BAR1_RW,
             Self::Allow {
@@ -3247,6 +3291,10 @@ impl P2pDecision {
                 reason: P2pAllowReason::AmdEpycStaticBar1,
                 ..
             } => P2pLogEvent::InfoAmdEpycStaticBar1P2pEnabled,
+            Self::Allow {
+                reason: P2pAllowReason::VmwareAmdPassthroughBar1,
+                ..
+            } => P2pLogEvent::InfoVmwareAmdBar1P2pEnabled,
             Self::Allow { .. } => P2pLogEvent::InfoP2pEnabled,
             Self::Deny {
                 reason:
@@ -3277,6 +3325,8 @@ pub struct HostBridgeP2pPolicy {
     pub force_unsafe_p2p: bool,
     /// `ga100_bar1_p2p` explicit opt-in for GA100 static 1:1 BAR1 P2P on bare-metal AMD EPYC (default `false`).
     pub ga100_bar1_p2p: bool,
+    /// `gb202_bar1_p2p` explicit opt-in for GB202 static 1:1 BAR1 P2P on VMware/AMD or AMD EPYC (default `false`).
+    pub gb202_bar1_p2p: bool,
 }
 
 impl HostBridgeP2pPolicy {
@@ -3292,6 +3342,7 @@ impl HostBridgeP2pPolicy {
             dyn_bar1_p2p_param,
             force_unsafe_p2p,
             ga100_bar1_p2p: false,
+            gb202_bar1_p2p: false,
         }
     }
 
@@ -3299,6 +3350,36 @@ impl HostBridgeP2pPolicy {
     pub const fn with_ga100_bar1_p2p(mut self, enabled: bool) -> Self {
         self.ga100_bar1_p2p = enabled;
         self
+    }
+
+    /// Enables or disables opt-in GB202 static BAR1 P2P on verified VMware/AMD or AMD EPYC.
+    pub const fn with_gb202_bar1_p2p(mut self, enabled: bool) -> Self {
+        self.gb202_bar1_p2p = enabled;
+        self
+    }
+
+    /// Strict VMware/AMD passthrough signature:
+    /// Intel 440BX host bridge (`8086:7190`) with VMware subsystem vendor (`0x15ad`)
+    /// + AMD Zen/EPYC CPU (`AuthenticAMD`, family >= `0x17`)
+    /// + no guest vIOMMU (`IommuMode::Disabled`)
+    /// + ACS redirect disabled + static 1:1 BAR1 ready.
+    /// Hard-rejects consumer Intel Raptor Lake / Alder Lake even if spoofed.
+    pub const fn is_vmware_amd_passthrough_bar1(topo: &P2pTopologyInfo) -> bool {
+        if Self::find_blocked_root_port(topo).is_some()
+            || Self::is_blocked_consumer_intel_host_bridge(topo.host_bridge)
+        {
+            return false;
+        }
+        topo.host_bridge.vendor == PCI_VENDOR_INTEL
+            && topo.host_bridge.device == PCI_DEV_INTEL_440BX_HOST
+            && topo.host_subvendor == PCI_VENDOR_VMWARE
+            && matches!(topo.hypervisor_type, HV_TYPE_VMWARE | HV_TYPE_UNKNOWN)
+            && topo.cpu_vendor == CPU_VENDOR_AMD
+            && topo.cpu_family >= AMD_ZEN_MIN_FAMILY
+            && matches!(topo.iommu_mode, IommuMode::Disabled)
+            && !topo.acs_redirect_enabled
+            && !topo.non_root_acs_redirect
+            && topo.static_bar1_ready
     }
 
     /// Returns true if `id` is a verified bare-metal AMD EPYC server host bridge
@@ -3403,13 +3484,9 @@ impl HostBridgeP2pPolicy {
         let topo = P2pTopologyInfo {
             host_bridge,
             gpu_a_root_port: root_port,
-            gpu_b_root_port: None,
-            common_pcie_switch: false,
             acs_redirect_enabled,
-            non_root_acs_redirect: false,
             iommu_mode,
-            hypervisor_type: HV_TYPE_UNKNOWN,
-            hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         self.evaluate(&topo)
     }
@@ -3476,6 +3553,66 @@ impl HostBridgeP2pPolicy {
             if topo.acs_redirect_enabled {
                 return P2pDecision::Deny {
                     reason: P2pDenyReason::AcsRedirectEnabled,
+                };
+            }
+            return P2pDecision::Deny {
+                reason: P2pDenyReason::UnverifiedHostBridge {
+                    host_bridge: topo.host_bridge,
+                },
+            };
+        }
+
+        // Strict opt-in Blackwell2 Static BAR1 P2P path (`gb202_bar1_p2p=1`, independent of
+        // legacy `force_p2p`, while `ga100_p2p_policy=ForceOff` still overrides above):
+        // hard-blocks Raptor Lake / Alder Lake, requires static_bar1_ready, and admits ONLY
+        // reviewed VMware/AMD Zen passthrough or bare-metal AMD EPYC.
+        if self.gb202_bar1_p2p {
+            if let Some(root_port) = Self::find_blocked_root_port(topo) {
+                return P2pDecision::Deny {
+                    reason: P2pDenyReason::ConsumerIntelRootPort { root_port },
+                };
+            }
+            if Self::is_blocked_consumer_intel_host_bridge(topo.host_bridge) {
+                return P2pDecision::Deny {
+                    reason: P2pDenyReason::ConsumerIntelHostBridge {
+                        host_bridge: topo.host_bridge,
+                    },
+                };
+            }
+            if topo.acs_redirect_enabled || topo.non_root_acs_redirect {
+                return P2pDecision::Deny {
+                    reason: P2pDenyReason::AcsRedirectEnabled,
+                };
+            }
+            if matches!(topo.iommu_mode, IommuMode::StrictTranslating) {
+                return P2pDecision::Deny {
+                    reason: P2pDenyReason::IommuStrictTranslating,
+                };
+            }
+            if !topo.static_bar1_ready {
+                return P2pDecision::Deny {
+                    reason: P2pDenyReason::StaticBar1NotReady,
+                };
+            }
+            if Self::is_vmware_amd_passthrough_bar1(topo) {
+                return P2pDecision::Allow {
+                    allow_bar1_p2p: true,
+                    allow_atomics: false,
+                    allow_dyn_bar1_p2p: false,
+                    explicitly_overridden: false,
+                    reason: P2pAllowReason::VmwareAmdPassthroughBar1,
+                };
+            }
+            if Self::is_whitelisted_amd_epyc(topo)
+                && !topo.hypervisor_present
+                && topo.hypervisor_type == HV_TYPE_UNKNOWN
+            {
+                return P2pDecision::Allow {
+                    allow_bar1_p2p: true,
+                    allow_atomics: false,
+                    allow_dyn_bar1_p2p: false,
+                    explicitly_overridden: false,
+                    reason: P2pAllowReason::AmdEpycStaticBar1,
                 };
             }
             return P2pDecision::Deny {
@@ -4913,6 +5050,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
 
         // Auto, AllowAmdEpyc, AND UnsafeForceAll (without force_unsafe_p2p=1) all hard-block Intel Raptor Lake!
@@ -4977,6 +5115,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         // Incoming EPYC board: Genoa (0x1022:0x14a4 / 0x14ab) and Turin (0x1022:0x153a / 0x153d).
         let incoming_genoa = P2pTopologyInfo {
@@ -4989,6 +5128,7 @@ mod tests {
             iommu_mode: IommuMode::Disabled,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         let incoming_turin = P2pTopologyInfo {
             host_bridge: PciId::new(PCI_VENDOR_AMD, PCI_DEV_AMD_TURIN_HOST),
@@ -5000,6 +5140,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
 
         for topo in [epyc_rome_chassis, incoming_genoa, incoming_turin] {
@@ -5098,6 +5239,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         assert_eq!(
             HostBridgeP2pPolicy::safe_default().evaluate(&plx_switch),
@@ -5124,6 +5266,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         assert_eq!(
             HostBridgeP2pPolicy::safe_default().evaluate(&xeon_spr),
@@ -5270,6 +5413,7 @@ mod tests {
                 iommu_mode: iommu,
                 hypervisor_type: HV_TYPE_UNKNOWN,
                 hypervisor_present: false,
+                ..P2pTopologyInfo::EMPTY
             };
             assert_eq!(
                 pol_off.evaluate(&topo),
@@ -5292,6 +5436,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
 
         let mut strict = base_58;
@@ -5360,6 +5505,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..P2pTopologyInfo::EMPTY
         };
         assert_eq!(
             pol.evaluate(&rpl_bench),
@@ -5384,6 +5530,59 @@ mod tests {
         assert_eq!(
             pol.evaluate(&unk_hv),
             P2pDecision::Deny { reason: P2pDenyReason::AcsRedirectEnabled }
+        );
+    }
+
+    #[test]
+    fn gb202_vmware_amd_passthrough_bar1_p2p_policy_and_guards() {
+        let vmw_54 = P2pTopologyInfo {
+            host_bridge: PciId::new(PCI_VENDOR_INTEL, PCI_DEV_INTEL_440BX_HOST),
+            host_subvendor: PCI_VENDOR_VMWARE,
+            gpu_a_root_port: None,
+            gpu_b_root_port: None,
+            common_pcie_switch: false,
+            acs_redirect_enabled: false,
+            non_root_acs_redirect: false,
+            iommu_mode: IommuMode::Disabled,
+            cpu_vendor: CPU_VENDOR_AMD,
+            cpu_family: 0x19,
+            hypervisor_type: HV_TYPE_VMWARE,
+            hypervisor_present: true,
+            static_bar1_ready: true,
+        };
+        // Default gb202_bar1_p2p=false, force_p2p=0 -> denied
+        let pol_off = HostBridgeP2pPolicy::new(Ga100P2pPolicyMode::Auto, 0, true, false);
+        assert_eq!(
+            pol_off.evaluate(&vmw_54),
+            P2pDecision::Deny { reason: P2pDenyReason::DisabledByParam }
+        );
+        // Opt-in gb202_bar1_p2p=true -> allowed with 0x2043 caps, no GSP dyn bar1 keys
+        let pol_on = pol_off.with_gb202_bar1_p2p(true);
+        let dec = pol_on.evaluate(&vmw_54);
+        assert!(dec.is_static_bar1_p2p());
+        assert_eq!(dec.rmapi_p2p_caps(), RM_P2P_CAPS_STATIC_BAR1_RW);
+        assert!(!dec.gsp_dyn_bar1_p2p_enabled());
+        assert_eq!(dec.log_event(), P2pLogEvent::InfoVmwareAmdBar1P2pEnabled);
+
+        // Hidden VMware CPUID (hypervisor.cpuid.v0 = FALSE -> HV_TYPE_UNKNOWN) still admitted
+        let hidden = P2pTopologyInfo { hypervisor_type: HV_TYPE_UNKNOWN, hypervisor_present: false, ..vmw_54 };
+        assert!(pol_on.evaluate(&hidden).is_static_bar1_p2p());
+
+        // Non-VMware hypervisor (KVM), Intel CPU, strict IOMMU, ACS, or !static_bar1_ready denied
+        assert!(!pol_on.evaluate(&P2pTopologyInfo { hypervisor_type: HV_TYPE_KVM, ..vmw_54 }).is_allowed());
+        assert!(!pol_on.evaluate(&P2pTopologyInfo { cpu_vendor: CPU_VENDOR_INTEL, ..vmw_54 }).is_allowed());
+        assert!(!pol_on.evaluate(&P2pTopologyInfo { iommu_mode: IommuMode::StrictTranslating, ..vmw_54 }).is_allowed());
+        assert!(!pol_on.evaluate(&P2pTopologyInfo { acs_redirect_enabled: true, ..vmw_54 }).is_allowed());
+        assert_eq!(
+            pol_on.evaluate(&P2pTopologyInfo { static_bar1_ready: false, ..vmw_54 }),
+            P2pDecision::Deny { reason: P2pDenyReason::StaticBar1NotReady }
+        );
+        // ForceOff overrides gb202_bar1_p2p
+        let pol_force_off = HostBridgeP2pPolicy::new(Ga100P2pPolicyMode::ForceOff, 0, true, false)
+            .with_gb202_bar1_p2p(true);
+        assert_eq!(
+            pol_force_off.evaluate(&vmw_54),
+            P2pDecision::Deny { reason: P2pDenyReason::DisabledByPolicy }
         );
     }
 }

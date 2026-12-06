@@ -1770,7 +1770,8 @@ int nv_rs_pci_gsp_sysinfo(struct nv_rs_pci *p, struct nv_rs_pci_sysinfo *out)
     return 0;
 }
 
-static void nv_rs_find_host_bridge_ids(u16 *vendor, u16 *device)
+static void nv_rs_find_host_bridge_ids(u16 *vendor, u16 *device,
+                                       u16 *subvendor, u16 *subdevice)
 {
     struct pci_dev *host = pci_get_class(PCI_CLASS_BRIDGE_HOST << 8, NULL);
     if (!host) {
@@ -1781,10 +1782,14 @@ static void nv_rs_find_host_bridge_ids(u16 *vendor, u16 *device)
     if (host) {
         *vendor = host->vendor;
         *device = host->device;
+        *subvendor = host->subsystem_vendor;
+        *subdevice = host->subsystem_device;
         pci_dev_put(host);
     } else {
         *vendor = 0;
         *device = 0;
+        *subvendor = 0;
+        *subdevice = 0;
     }
 }
 
@@ -1809,10 +1814,30 @@ int nv_rs_pci_p2p_topology(struct pci_dev *pdev, struct nv_rs_p2p_topo *out)
     if (!pdev || !out)
         return -EINVAL;
     memset(out, 0, sizeof(*out));
-    nv_rs_find_host_bridge_ids(&out->host_vendor, &out->host_device);
+    nv_rs_find_host_bridge_ids(&out->host_vendor, &out->host_device,
+                               &out->host_subvendor, &out->host_subdevice);
     out->hypervisor_type = 4;
     out->hypervisor_present = 0;
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_X86)
+    {
+        u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+        char vendor_sig[12];
+        cpuid(0, &eax, &ebx, &ecx, &edx);
+        memcpy(vendor_sig + 0, &ebx, 4);
+        memcpy(vendor_sig + 4, &edx, 4);
+        memcpy(vendor_sig + 8, &ecx, 4);
+        if (memcmp(vendor_sig, "AuthenticAMD", 12) == 0)
+            out->cpu_vendor = 1;
+        else if (memcmp(vendor_sig, "GenuineIntel", 12) == 0)
+            out->cpu_vendor = 2;
+        if (eax >= 1u) {
+            u32 base_fam, ext_fam;
+            cpuid(1, &eax, &ebx, &ecx, &edx);
+            base_fam = (eax >> 8) & 0xfu;
+            ext_fam = (eax >> 20) & 0xffu;
+            out->cpu_family = (u16)(base_fam == 0xfu ? (base_fam + ext_fam) : base_fam);
+        }
+    }
     if (boot_cpu_has(X86_FEATURE_HYPERVISOR)) {
         char sigs[16][12];
         u32 idx = 0;

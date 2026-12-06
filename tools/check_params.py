@@ -194,6 +194,8 @@ EXPECT = [
     ("enable_resizable_bar", "bool", "Y", "0444", "compiled default, pinned"),
     ("force_p2p", "uint", "0 (0x0)", "0444", "PCIe P2P opt-in"),
     ("ga100_bar1_p2p", "bool", "N", "0444", "opt-in GA100 static BAR1 P2P on AMD EPYC"),
+    ("gb202_bar1_p2p", "bool", "N", "0444", "opt-in GB202 static BAR1 P2P on VMware/AMD or AMD EPYC"),
+    ("uvm_pt_ce_write", "bool", "N", "0444", "opt-in CE DMA writer for bulk VRAM 4 KiB page tables"),
     ("ga100_force_unsafe_p2p", "bool", "N", "0444", "compiled default, pinned"),
     ("ga100_late_pma", "bool", "N", "0444", "compiled default, pinned"),
     ("ga100_p2p_policy", "cb:uint", "0 (0x0)", "0444", "compiled default, pinned"),
@@ -221,7 +223,7 @@ ABSENT = [
     ("gsp_seq_legacy_poll", "seqpoll diagnostics not merged"),
 ]
 
-EXPECTED_TOTAL_PARAMS = 75
+EXPECTED_TOTAL_PARAMS = 77
 
 
 def main():

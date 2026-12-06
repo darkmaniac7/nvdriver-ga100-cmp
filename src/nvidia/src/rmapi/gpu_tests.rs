@@ -1604,6 +1604,7 @@ fn nv50_p2p_programs_the_mailbox_only_for_an_admitted_pair() {
                         iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                         hypervisor_present: false,
+                        ..GpuP2pTopo::EMPTY
                     },
                 )
                 .unwrap();

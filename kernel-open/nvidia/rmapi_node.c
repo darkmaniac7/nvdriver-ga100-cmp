@@ -90,7 +90,8 @@ extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern int nv_rs_rmapi_set_p2p_policy(void *node, u32 policy_mode,
                                       bool force_unsafe, bool dyn_bar1_p2p,
-                                      bool ga100_bar1_p2p);
+                                      bool ga100_bar1_p2p,
+                                      bool gb202_bar1_p2p);
 extern int nv_rs_rmapi_set_gsp_vmm_ipc(void *node, bool enabled);
 extern int nv_rs_rmapi_set_gpu_p2p_topo(void *node, u32 minor,
                                         const struct nv_rs_p2p_topo *topo);
@@ -5008,7 +5009,8 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_p2p_policy(state, nv_rs_ga100_p2p_policy(),
                                    nv_rs_ga100_force_unsafe_p2p(),
                                    nv_rs_dyn_bar1_p2p(),
-                                   nv_rs_ga100_bar1_p2p());
+                                   nv_rs_ga100_bar1_p2p(),
+                                   nv_rs_gb202_bar1_p2p());
         nv_rs_rmapi_set_gsp_vmm_ipc(state, nv_rs_gsp_vmm_ipc());
         nv_rs_rmapi_set_gsp_abi(gsp_abi);
     }

@@ -50,6 +50,7 @@ pub struct Gpu {
 pub struct GpuP2pTopo {
     pub host_vendor: u16,
     pub host_device: u16,
+    pub host_subvendor: u16,
     pub root_vendor: u16,
     pub root_device: u16,
     pub switch_key: u32,
@@ -57,8 +58,29 @@ pub struct GpuP2pTopo {
     pub acs_redirect: bool,
     pub non_root_acs_redirect: bool,
     pub iommu_mode: IommuMode,
+    pub cpu_vendor: u8,
+    pub cpu_family: u16,
     pub hypervisor_type: u8,
     pub hypervisor_present: bool,
+}
+
+impl GpuP2pTopo {
+    pub const EMPTY: Self = Self {
+        host_vendor: 0,
+        host_device: 0,
+        host_subvendor: 0,
+        root_vendor: 0,
+        root_device: 0,
+        switch_key: 0,
+        root_valid: false,
+        acs_redirect: false,
+        non_root_acs_redirect: false,
+        iommu_mode: IommuMode::StrictTranslating,
+        cpu_vendor: 0,
+        cpu_family: 0,
+        hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
+        hypervisor_present: false,
+    };
 }
 
 /// Static 1:1 BAR1 physical aperture and usable FB window for a GPU supporting direct BAR1 P2P.
@@ -97,6 +119,8 @@ pub struct GpuTable {
     pub dyn_bar1_p2p: bool,
     /// Opt-in GA100 static 1:1 BAR1 PCIe P2P on bare-metal AMD EPYC (default `false`).
     pub ga100_bar1_p2p: bool,
+    /// Opt-in GB202 static 1:1 BAR1 PCIe P2P on verified VMware/AMD or AMD EPYC (default `false`).
+    pub gb202_bar1_p2p: bool,
     /// Opt-in POSIX FD VMM IPC (`0x3d05..0x3d0c`, default `false`).
     pub gsp_vmm_ipc: bool,
     pub props: SystemProps,
@@ -116,6 +140,7 @@ impl GpuTable {
             force_unsafe_p2p: false,
             dyn_bar1_p2p: true,
             ga100_bar1_p2p: false,
+            gb202_bar1_p2p: false,
             gsp_vmm_ipc: false,
             props: SystemProps::new(),
         }
@@ -394,6 +419,21 @@ impl GpuTable {
         self.ga100_bar1_p2p = enabled;
     }
 
+    /// Enables or disables opt-in GB202 static BAR1 PCIe P2P (`gb202_bar1_p2p`).
+    pub fn set_gb202_bar1_p2p(&mut self, enabled: bool) {
+        self.gb202_bar1_p2p = enabled;
+    }
+
+    /// True when opt-in static BAR1 P2P is enabled for `gpu_id`'s chip family.
+    pub fn static_bar1_p2p_enabled_for_gpu(&self, gpu_id: u32) -> bool {
+        use crate::gpu::chip_arch::ArchFamily;
+        match self.gpu_arch_family(gpu_id) {
+            Some(ArchFamily::Ampere) => self.ga100_bar1_p2p,
+            Some(ArchFamily::Blackwell2) => self.gb202_bar1_p2p,
+            _ => false,
+        }
+    }
+
     /// Enables or disables opt-in POSIX FD VMM IPC (`gsp_vmm_ipc`).
     pub fn set_gsp_vmm_ipc(&mut self, enabled: bool) {
         self.gsp_vmm_ipc = enabled;
@@ -481,6 +521,18 @@ impl GpuTable {
             && self.bar1_p2p_window(gpu_b).is_some()
     }
 
+    /// True when `gb202_bar1_p2p=1` and both GPUs are distinct Blackwell2 chips with active
+    /// static 1:1 BAR1 windows (rejects heterogeneous pairs such as L4 Ada <-> GB202).
+    pub fn gb202_static_bar1_pair_eligible(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        use crate::gpu::chip_arch::ArchFamily;
+        self.gb202_bar1_p2p
+            && gpu_a != gpu_b
+            && self.gpu_arch_family(gpu_a) == Some(ArchFamily::Blackwell2)
+            && self.gpu_arch_family(gpu_b) == Some(ArchFamily::Blackwell2)
+            && self.bar1_p2p_window(gpu_a).is_some()
+            && self.bar1_p2p_window(gpu_b).is_some()
+    }
+
     /// Records PCIe root-port / switch / ACS / IOMMU topology for the GPU at `minor`.
     pub fn set_gpu_p2p_topo(&mut self, minor: u32, topo: GpuP2pTopo) -> Result<(), i32> {
         let slot = self
@@ -551,18 +603,21 @@ impl GpuTable {
             return SystemView::nvlink_link_mask(self, gpu_a, gpu_b) != 0
                 || self.p2p_decision_pair(gpu_a, gpu_b).is_allowed();
         }
-        self.ga100_static_bar1_pair_eligible(gpu_a, gpu_b)
+        (self.ga100_static_bar1_pair_eligible(gpu_a, gpu_b)
+            || self.gb202_static_bar1_pair_eligible(gpu_a, gpu_b))
             && self.p2p_decision_pair(gpu_a, gpu_b).is_static_bar1_p2p()
     }
 
     /// Evaluates `HostBridgeP2pPolicy` for GPU pair `(gpu_a, gpu_b)`. A pair with a chip that
     /// has no reviewed direct peer path ([`Self::p2p_path_reviewed`]) is denied first unless both
-    /// GPUs form an opt-in GA100 static BAR1 pair ([`Self::ga100_static_bar1_pair_eligible`]).
+    /// GPUs form an opt-in GA100 or GB202 static BAR1 pair.
     pub fn p2p_decision_pair(&self, gpu_a: u32, gpu_b: u32) -> P2pDecision {
-        use crate::gpu::ga100_platform::{HV_TYPE_UNKNOWN, P2pDenyReason};
+        use crate::gpu::ga100_platform::{CPU_VENDOR_UNKNOWN, HV_TYPE_UNKNOWN, P2pDenyReason};
         let reviewed = self.p2p_path_reviewed(gpu_a) && self.p2p_path_reviewed(gpu_b);
         let ga100_static = !reviewed && self.ga100_static_bar1_pair_eligible(gpu_a, gpu_b);
-        if !reviewed && !ga100_static {
+        let gb202_static =
+            !reviewed && !ga100_static && self.gb202_static_bar1_pair_eligible(gpu_a, gpu_b);
+        if !reviewed && !ga100_static && !gb202_static {
             return P2pDecision::Deny {
                 reason: P2pDenyReason::NoReviewedP2pPath,
             };
@@ -573,7 +628,8 @@ impl GpuTable {
             self.dyn_bar1_p2p,
             self.force_unsafe_p2p,
         )
-        .with_ga100_bar1_p2p(ga100_static);
+        .with_ga100_bar1_p2p(ga100_static)
+        .with_gb202_bar1_p2p(gb202_static);
         let topo_a = self.gpu_p2p_topo(gpu_a);
         let topo_b = self.gpu_p2p_topo(gpu_b);
         let host_bridge = match (topo_a, topo_b) {
@@ -615,12 +671,27 @@ impl GpuTable {
             }
             (Some(IommuMode::Disabled), _) | (_, Some(IommuMode::Disabled)) => IommuMode::Disabled,
             (None, None) => {
-                if ga100_static {
+                if ga100_static || gb202_static {
                     IommuMode::StrictTranslating
                 } else {
                     IommuMode::Passthrough
                 }
             }
+        };
+        let host_subvendor = match (topo_a, topo_b) {
+            (Some(a), _) if a.host_subvendor != 0 => a.host_subvendor,
+            (_, Some(b)) if b.host_subvendor != 0 => b.host_subvendor,
+            _ => 0,
+        };
+        let cpu_vendor = match (topo_a, topo_b) {
+            (Some(a), _) if a.cpu_vendor != CPU_VENDOR_UNKNOWN => a.cpu_vendor,
+            (_, Some(b)) if b.cpu_vendor != CPU_VENDOR_UNKNOWN => b.cpu_vendor,
+            _ => CPU_VENDOR_UNKNOWN,
+        };
+        let cpu_family = match (topo_a, topo_b) {
+            (Some(a), _) if a.cpu_family != 0 => a.cpu_family,
+            (_, Some(b)) if b.cpu_family != 0 => b.cpu_family,
+            _ => 0,
         };
         if ga100_static && (gpu_a_root_port.is_none() || gpu_b_root_port.is_none()) {
             return P2pDecision::Deny {
@@ -633,14 +704,18 @@ impl GpuTable {
         }
         let topo = P2pTopologyInfo {
             host_bridge,
+            host_subvendor,
             gpu_a_root_port,
             gpu_b_root_port,
             common_pcie_switch,
             acs_redirect_enabled,
             non_root_acs_redirect,
             iommu_mode,
+            cpu_vendor,
+            cpu_family,
             hypervisor_type,
             hypervisor_present,
+            static_bar1_ready: ga100_static || gb202_static,
         };
         policy.evaluate(&topo)
     }
@@ -1000,6 +1075,7 @@ mod tests {
                         iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                         hypervisor_present: false,
+                        ..GpuP2pTopo::EMPTY
                     },
                 )
                 .unwrap();
@@ -1104,6 +1180,7 @@ mod tests {
                         iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                         hypervisor_present: false,
+                        ..GpuP2pTopo::EMPTY
                     },
                 )
                 .unwrap();
@@ -1217,6 +1294,7 @@ mod tests {
                 iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                 hypervisor_present: false,
+                ..GpuP2pTopo::EMPTY
             },
         )
         .unwrap();
@@ -1234,6 +1312,7 @@ mod tests {
                 iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                 hypervisor_present: false,
+                ..GpuP2pTopo::EMPTY
             },
         )
         .unwrap();
@@ -1280,6 +1359,7 @@ mod tests {
                     iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                     hypervisor_present: false,
+                    ..GpuP2pTopo::EMPTY
                 },
             )
             .unwrap();
@@ -1363,6 +1443,7 @@ mod tests {
                     iommu_mode: IommuMode::Passthrough,
                 hypervisor_type: crate::gpu::ga100_platform::HV_TYPE_UNKNOWN,
                     hypervisor_present: false,
+                    ..GpuP2pTopo::EMPTY
                 },
             )
             .unwrap();
@@ -1453,6 +1534,7 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..GpuP2pTopo::EMPTY
         };
         tbl.set_gpu_p2p_topo(0, rome_58).unwrap();
         tbl.set_gpu_p2p_topo(1, rome_58).unwrap();
@@ -1531,11 +1613,95 @@ mod tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: false,
+            ..GpuP2pTopo::EMPTY
         };
         let mut rpl_b = rpl_a;
         rpl_b.root_device = PCI_DEV_INTEL_RPL_PEG60;
         tbl.set_gpu_p2p_topo(0, rpl_a).unwrap();
         tbl.set_gpu_p2p_topo(1, rpl_b).unwrap();
         assert!(!tbl.p2p_pair_admitted(a, b));
+    }
+
+    #[test]
+    fn gb202_and_ga100_static_bar1_p2p_unified_and_heterogeneous_rejected() {
+        use crate::gpu::ga100_platform::{
+            CPU_VENDOR_AMD, HV_TYPE_VMWARE, PCI_DEV_INTEL_440BX_HOST, PCI_VENDOR_INTEL,
+            PCI_VENDOR_VMWARE, RM_P2P_CAPS_STATIC_BAR1_RW,
+        };
+        use crate::rmapi::gpu::GpuFacts;
+        let mut tbl = GpuTable::new();
+        let make_gpu = |id: u32, minor: u32, boot0: u32| Gpu {
+            card: nv_rs_abi::CardInfo {
+                valid: 1,
+                pci_info: nv_rs_abi::PciInfo {
+                    domain: 0,
+                    bus: (minor + 1) as u8,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2bb1,
+                },
+                gpu_id: id,
+                interrupt_line: 0,
+                reg_address: 0,
+                reg_size: 0,
+                fb_address: 0x1f80_0000_0000 + u64::from(minor) * (128 << 30),
+                fb_size: 128 << 30,
+                minor_number: minor,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            opens: 0,
+            attached: None,
+            facts: Some(GpuFacts::new(boot0, 0x2bb1_10de, 0, 0xa1)),
+        };
+
+        let vmw_topo = GpuP2pTopo {
+            host_vendor: PCI_VENDOR_INTEL,
+            host_device: PCI_DEV_INTEL_440BX_HOST,
+            host_subvendor: PCI_VENDOR_VMWARE,
+            root_valid: false,
+            acs_redirect: false,
+            non_root_acs_redirect: false,
+            iommu_mode: IommuMode::Disabled,
+            cpu_vendor: CPU_VENDOR_AMD,
+            cpu_family: 0x19,
+            hypervisor_type: HV_TYPE_VMWARE,
+            hypervisor_present: true,
+            ..GpuP2pTopo::EMPTY
+        };
+
+        for (id, minor, boot0) in [
+            (0x0100u32, 0u32, 0x1b20_00a1u32), // Blackwell2
+            (0x0200u32, 1u32, 0x1b20_00a1u32), // Blackwell2
+            (0x0300u32, 2u32, 0x1930_00a1u32), // Ada (L4)
+            (0x0400u32, 3u32, 0x1700_00a1u32), // Ampere (GA100)
+        ] {
+            tbl.add(make_gpu(id, minor, boot0)).unwrap();
+            tbl.set_gpu_p2p_topo(minor, vmw_topo).unwrap();
+            tbl.set_gpu_bar1_p2p_range(
+                id,
+                0x1f80_0000_0000 + u64::from(minor) * (128 << 30),
+                128 << 30,
+                0,
+                95 << 30,
+            );
+        }
+
+        // Default off: GB202 pair denied
+        assert!(!tbl.p2p_pair_admitted(0x0100, 0x0200));
+        // Enable gb202_bar1_p2p=true: GB202 <-> GB202 admitted with 0x2043 caps
+        tbl.set_gb202_bar1_p2p(true);
+        assert!(tbl.p2p_pair_admitted(0x0100, 0x0200));
+        assert_eq!(tbl.p2p_decision_pair(0x0100, 0x0200).rmapi_p2p_caps(), RM_P2P_CAPS_STATIC_BAR1_RW);
+        // Heterogeneous pairs L4 <-> GB202 and GA100 <-> GB202 MUST stay rejected even with both params on
+        tbl.set_ga100_bar1_p2p(true);
+        assert!(!tbl.p2p_pair_admitted(0x0100, 0x0300));
+        assert!(!tbl.p2p_pair_admitted(0x0100, 0x0400));
+        assert!(!tbl.p2p_pair_admitted(0x0300, 0x0400));
+        assert!(tbl.static_bar1_p2p_enabled_for_gpu(0x0100));
+        assert!(tbl.static_bar1_p2p_enabled_for_gpu(0x0400));
+        assert!(!tbl.static_bar1_p2p_enabled_for_gpu(0x0300));
     }
 }

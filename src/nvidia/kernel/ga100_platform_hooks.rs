@@ -19,25 +19,28 @@ use nv_rs_core::gpu::hbm_clock::{
 use nv_rs_core::gpu::gsp_sequencer::SequencerHost;
 use nv_rs_core::rmapi::system::GpuP2pTopo;
 
-/// 20-byte C-compatible PCIe P2P topology snapshot mirroring `struct nv_rs_p2p_topo`
+/// 24-byte C-compatible PCIe P2P topology snapshot mirroring `struct nv_rs_p2p_topo`
 /// in `kernel-open/nvidia/pci_adapter.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct RawP2pTopo {
     pub host_vendor: u16,
     pub host_device: u16,
+    pub host_subvendor: u16,
+    pub host_subdevice: u16,
     pub root_vendor: u16,
     pub root_device: u16,
     pub switch_key: u32,
     pub root_valid: u8,
     pub acs_redirect: u8,
     pub iommu_mode: u8,
+    pub cpu_vendor: u8,
+    pub cpu_family: u16,
     pub hypervisor_type: u8,
     pub hypervisor_present: u8,
-    pub _pad: [u8; 3],
 }
 
-const _: () = assert!(core::mem::size_of::<RawP2pTopo>() == 20);
+const _: () = assert!(core::mem::size_of::<RawP2pTopo>() == 24);
 
 impl RawP2pTopo {
     #[inline]
@@ -54,6 +57,7 @@ impl RawP2pTopo {
         GpuP2pTopo {
             host_vendor: self.host_vendor,
             host_device: self.host_device,
+            host_subvendor: self.host_subvendor,
             root_vendor: self.root_vendor,
             root_device: self.root_device,
             switch_key: self.switch_key,
@@ -61,6 +65,8 @@ impl RawP2pTopo {
             acs_redirect: (self.acs_redirect & 1) != 0,
             non_root_acs_redirect: (self.acs_redirect & 2) != 0,
             iommu_mode: Self::decode_iommu_mode(self.iommu_mode),
+            cpu_vendor: self.cpu_vendor,
+            cpu_family: self.cpu_family,
             hypervisor_type: self.hypervisor_type,
             hypervisor_present: self.hypervisor_present != 0,
         }
@@ -106,6 +112,7 @@ extern "C" {
     pub fn nv_rs_ga100_p2p_policy() -> u32;
     pub fn nv_rs_ga100_force_unsafe_p2p() -> bool;
     pub fn nv_rs_ga100_bar1_p2p() -> bool;
+    pub fn nv_rs_gb202_bar1_p2p() -> bool;
     pub fn nv_rs_ga100_p2p_log(event_code: u32, vendor: u16, device: u16);
     pub fn nv_rs_force_p2p() -> u32;
     pub fn nv_rs_pci_lease_p2p_topology(pci: *mut c_void, out: *mut RawP2pTopo) -> i32;
@@ -210,9 +217,14 @@ pub fn boot_p2p_registry(
 ) -> (bool, u32, PciId) {
     if !chip_reviewed && decision.is_allowed() {
         if decision.is_static_bar1_p2p() {
-            // GA100 CPU-local Static BAR1 P2P needs zero GSP-RM registry keys (R4):
-            // log info event 7 while keeping SET_REGISTRY identical to default-off.
-            return (false, 7u32, host_bridge);
+            // CPU-local Static BAR1 P2P needs zero GSP-RM registry keys (R4):
+            // log info event 7 (GA100/EPYC) or 8 (GB202 VMware/AMD) while keeping
+            // SET_REGISTRY identical to default-off.
+            let code = match decision.log_event() {
+                P2pLogEvent::InfoVmwareAmdBar1P2pEnabled => 8u32,
+                _ => 7u32,
+            };
+            return (false, code, host_bridge);
         }
         return (false, P2P_LOG_REGISTRY_WITHHELD, host_bridge);
     }
@@ -232,6 +244,7 @@ pub fn boot_p2p_registry(
         P2pLogEvent::WarnUnsafeOverrideActive => (4u32, root_port.unwrap_or(host_bridge)),
         P2pLogEvent::InfoP2pEnabled => (5u32, host_bridge),
         P2pLogEvent::InfoAmdEpycStaticBar1P2pEnabled => (7u32, host_bridge),
+        P2pLogEvent::InfoVmwareAmdBar1P2pEnabled => (8u32, host_bridge),
     };
     (decision.gsp_dyn_bar1_p2p_enabled(), event_code, log_id)
 }
@@ -254,6 +267,7 @@ pub fn evaluate_boot_p2p_and_log(
     let force_p2p = unsafe { nv_rs_force_p2p() };
     let force_unsafe = unsafe { nv_rs_ga100_force_unsafe_p2p() };
     let ga100_bar1_p2p = unsafe { nv_rs_ga100_bar1_p2p() };
+    let gb202_bar1_p2p = unsafe { nv_rs_gb202_bar1_p2p() };
     let policy = HostBridgeP2pPolicy::new(mode, force_p2p, dyn_bar1_p2p, force_unsafe);
 
     let host_bridge = if topo_ok {
@@ -277,16 +291,35 @@ pub fn evaluate_boot_p2p_and_log(
     let decision = if family == ArchFamily::Ampere && ga100_bar1_p2p && topo_ok {
         let epyc_topo = P2pTopologyInfo {
             host_bridge,
+            host_subvendor: raw_topo.host_subvendor,
             gpu_a_root_port: root_port,
-            gpu_b_root_port: None,
-            common_pcie_switch: false,
             acs_redirect_enabled: acs,
             non_root_acs_redirect: non_root_acs,
             iommu_mode: iommu,
+            cpu_vendor: raw_topo.cpu_vendor,
+            cpu_family: raw_topo.cpu_family,
             hypervisor_type: raw_topo.hypervisor_type,
-            hypervisor_present: false,
+            hypervisor_present: raw_topo.hypervisor_present != 0,
+            static_bar1_ready: true,
+            ..P2pTopologyInfo::EMPTY
         };
         policy.with_ga100_bar1_p2p(true).evaluate(&epyc_topo)
+    } else if family == ArchFamily::Blackwell2 && !chip_reviewed && gb202_bar1_p2p && topo_ok {
+        let vmware_topo = P2pTopologyInfo {
+            host_bridge,
+            host_subvendor: raw_topo.host_subvendor,
+            gpu_a_root_port: root_port,
+            acs_redirect_enabled: acs,
+            non_root_acs_redirect: non_root_acs,
+            iommu_mode: iommu,
+            cpu_vendor: raw_topo.cpu_vendor,
+            cpu_family: raw_topo.cpu_family,
+            hypervisor_type: raw_topo.hypervisor_type,
+            hypervisor_present: raw_topo.hypervisor_present != 0,
+            static_bar1_ready: true,
+            ..P2pTopologyInfo::EMPTY
+        };
+        policy.with_gb202_bar1_p2p(true).evaluate(&vmware_topo)
     } else {
         policy.evaluate_single_gpu(host_bridge, root_port, acs, iommu)
     };
@@ -711,18 +744,22 @@ mod tests {
         static TEST_FORCE_P2P: AtomicU32 = AtomicU32::new(0);
         static TEST_FORCE_UNSAFE: AtomicBool = AtomicBool::new(false);
         static TEST_GA100_BAR1_P2P: AtomicBool = AtomicBool::new(false);
+        static TEST_GB202_BAR1_P2P: AtomicBool = AtomicBool::new(false);
         static TEST_TOPO: Mutex<RawP2pTopo> = Mutex::new(RawP2pTopo {
             host_vendor: 0,
             host_device: 0,
+            host_subvendor: 0,
+            host_subdevice: 0,
             root_vendor: 0,
             root_device: 0,
             switch_key: 0,
             root_valid: 0,
             acs_redirect: 0,
             iommu_mode: 0,
+            cpu_vendor: 0,
+            cpu_family: 0,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: 0,
-            _pad: [0; 3],
         });
         static TEST_LOGS: Mutex<Vec<(u32, u16, u16)>> = Mutex::new(Vec::new());
 
@@ -738,7 +775,12 @@ mod tests {
             TEST_FORCE_P2P.store(force_p2p, Ordering::SeqCst);
             TEST_FORCE_UNSAFE.store(force_unsafe, Ordering::SeqCst);
             TEST_GA100_BAR1_P2P.store(ga100_bar1_p2p, Ordering::SeqCst);
+            TEST_GB202_BAR1_P2P.store(false, Ordering::SeqCst);
             TEST_LOGS.lock().unwrap().clear();
+        }
+
+        pub fn set_gb202_bar1_p2p(enabled: bool) {
+            TEST_GB202_BAR1_P2P.store(enabled, Ordering::SeqCst);
         }
 
         pub fn take_logs() -> Vec<(u32, u16, u16)> {
@@ -777,6 +819,11 @@ mod tests {
         }
 
         #[no_mangle]
+        pub extern "C" fn nv_rs_gb202_bar1_p2p() -> bool {
+            TEST_GB202_BAR1_P2P.load(Ordering::SeqCst)
+        }
+
+        #[no_mangle]
         pub extern "C" fn nv_rs_ga100_p2p_log(event_code: u32, vendor: u16, device: u16) {
             TEST_LOGS.lock().unwrap().push((event_code, vendor, device));
         }
@@ -792,15 +839,18 @@ mod tests {
         let epyc_rome_chassis = RawP2pTopo {
             host_vendor: PCI_VENDOR_AMD,
             host_device: PCI_DEV_AMD_ROME_HOST,
+            host_subvendor: 0,
+            host_subdevice: 0,
             root_vendor: PCI_VENDOR_AMD,
             root_device: PCI_DEV_AMD_ROME_ROOT_PORT,
             switch_key: 0,
             root_valid: 1,
             acs_redirect: 1,
             iommu_mode: 1,
+            cpu_vendor: 1,
+            cpu_family: 0x17,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: 0,
-            _pad: [0; 3],
         };
 
         boot_p2p_stubs::configure(epyc_rome_chassis, 0, 0, false, false);
@@ -876,15 +926,18 @@ mod tests {
         let rpl_181 = RawP2pTopo {
             host_vendor: PCI_VENDOR_INTEL,
             host_device: 0xa700,
+            host_subvendor: 0,
+            host_subdevice: 0,
             root_vendor: PCI_VENDOR_INTEL,
             root_device: PCI_DEV_INTEL_RPL_PEG11,
             switch_key: 0,
             root_valid: 1,
             acs_redirect: 0,
             iommu_mode: 1,
+            cpu_vendor: 2,
+            cpu_family: 6,
             hypervisor_type: HV_TYPE_UNKNOWN,
             hypervisor_present: 0,
-            _pad: [0; 3],
         };
         boot_p2p_stubs::configure(rpl_181, 0, 0, false, true);
         assert!(!evaluate_boot_p2p_and_log(
@@ -913,5 +966,62 @@ mod tests {
             ArchFamily::Blackwell2
         ));
         assert!(boot_p2p_stubs::take_logs().is_empty());
+    }
+
+    #[test]
+    fn gb202_boot_p2p_registry_logs_vmware_amd_and_withholds_keys() {
+        use nv_rs_core::gpu::ga100_platform::{
+            CPU_VENDOR_AMD, HV_TYPE_VMWARE, PCI_DEV_INTEL_440BX_HOST, PCI_VENDOR_INTEL,
+            PCI_VENDOR_VMWARE,
+        };
+        let _lock = crate::test_lock::lock();
+        let vmw_54 = RawP2pTopo {
+            host_vendor: PCI_VENDOR_INTEL,
+            host_device: PCI_DEV_INTEL_440BX_HOST,
+            host_subvendor: PCI_VENDOR_VMWARE,
+            host_subdevice: 0x1976,
+            root_vendor: 0,
+            root_device: 0,
+            switch_key: 0,
+            root_valid: 0,
+            acs_redirect: 0,
+            iommu_mode: 0,
+            cpu_vendor: CPU_VENDOR_AMD,
+            cpu_family: 0x19,
+            hypervisor_type: HV_TYPE_VMWARE,
+            hypervisor_present: 1,
+        };
+        // Default gb202_bar1_p2p=false: no keys, no logs
+        boot_p2p_stubs::configure(vmw_54, 0, 0, false, false);
+        assert!(!evaluate_boot_p2p_and_log(
+            core::ptr::null_mut(),
+            true,
+            false,
+            ArchFamily::Blackwell2
+        ));
+        assert!(boot_p2p_stubs::take_logs().is_empty());
+
+        // Opt-in gb202_bar1_p2p=true on Blackwell2: no GSP dyn keys, logs event 8
+        boot_p2p_stubs::set_gb202_bar1_p2p(true);
+        assert!(!evaluate_boot_p2p_and_log(
+            core::ptr::null_mut(),
+            true,
+            false,
+            ArchFamily::Blackwell2
+        ));
+        assert_eq!(
+            boot_p2p_stubs::take_logs(),
+            vec![(8, PCI_VENDOR_INTEL, PCI_DEV_INTEL_440BX_HOST)]
+        );
+
+        // Ada (L4) stays silent even when gb202_bar1_p2p=true
+        assert!(!evaluate_boot_p2p_and_log(
+            core::ptr::null_mut(),
+            true,
+            false,
+            ArchFamily::Ada
+        ));
+        assert!(boot_p2p_stubs::take_logs().is_empty());
+        boot_p2p_stubs::set_gb202_bar1_p2p(false);
     }
 }

@@ -5220,16 +5220,22 @@ pub fn bar1_p2p_info(gpu_id: u32) -> Option<(u64, u64, u64, u64, ArchFamily)> {
     if !session.is_active() || session.is_shutdown() {
         return None;
     }
-    // U4: GA100 MMU V2 peer/sysmem PFN physical reach is 47 bits (128 TiB).
-    const GA100_PA_LIMIT: u64 = 1u64 << 47;
+    // U4: GA100 MMU V2 peer/sysmem PFN physical reach is 47 bits (128 TiB);
+    // Hopper/Blackwell MMU V3 supports full 52-bit peer BAR1 GPAs.
+    let pa_limit: u64 =
+        if session.family.mmu_format() == nv_rs_core::gpu::chip_arch::MmuFormat::Ver3 {
+            1u64 << 52
+        } else {
+            1u64 << 47
+        };
     if session.workspace.is_null() {
         #[cfg(test)]
         {
             let (phys, bytes, usable_base, usable_end) = session.test_bar1_p2p;
-            if phys == 0 || phys >= GA100_PA_LIMIT || bytes == 0 {
+            if phys == 0 || phys >= pa_limit || bytes == 0 {
                 return None;
             }
-            let reachable_end = usable_end.min(bytes).min(GA100_PA_LIMIT - phys);
+            let reachable_end = usable_end.min(bytes).min(pa_limit - phys);
             if reachable_end > usable_base {
                 return Some((phys, bytes, usable_base, reachable_end, session.family));
             }
@@ -5240,7 +5246,7 @@ pub fn bar1_p2p_info(gpu_id: u32) -> Option<(u64, u64, u64, u64, ArchFamily)> {
     if !ws.static_bar1_ready
         || !ws.bar1_physical
         || ws.bar1_phys == 0
-        || ws.bar1_phys >= GA100_PA_LIMIT
+        || ws.bar1_phys >= pa_limit
         || ws.bar1_bytes == 0
     {
         return None;
@@ -5255,7 +5261,7 @@ pub fn bar1_p2p_info(gpu_id: u32) -> Option<(u64, u64, u64, u64, ArchFamily)> {
     let usable_fb_end = usable_limit.checked_add(1)?;
     let reachable_end = usable_fb_end
         .min(ws.bar1_bytes)
-        .min(GA100_PA_LIMIT - ws.bar1_phys);
+        .min(pa_limit - ws.bar1_phys);
     if reachable_end <= usable_fb_base {
         return None;
     }
@@ -14064,6 +14070,7 @@ pub(crate) mod tests {
             );
             test_deactivate_dummy_session(GPU);
         }
+    }
 
     #[test]
     fn ce_pt_doorbell_gb202_param_and_time0_guards() {
@@ -14154,5 +14161,39 @@ pub(crate) mod tests {
 
         crate::ce_pt::test_hooks::PARAM_ENABLED.store(false, Ordering::SeqCst);
         retire_fake_session(ga_slot);
+    }
+
+    #[test]
+    fn bar1_p2p_info_allows_52bit_gb202_while_keeping_47bit_ga100_ceiling() {
+        let _lock = crate::test_lock::lock();
+        const GPU_GB: u32 = 0x00fe_b202;
+        const PA_47: u64 = 1u64 << 47;
+        const PA_52: u64 = 1u64 << 52;
+        unsafe {
+            // 48-bit BAR1 GPA (> 47-bit GA100 ceiling) is accepted on Blackwell2 MMU V3.
+            test_install_bar1_p2p_session(
+                3,
+                GPU_GB,
+                ArchFamily::Blackwell2,
+                PA_47 + (1u64 << 40),
+                128 << 30,
+                95 << 30,
+            );
+            assert_eq!(
+                bar1_p2p_info(GPU_GB),
+                Some((PA_47 + (1u64 << 40), 128 << 30, 0, 95 << 30, ArchFamily::Blackwell2))
+            );
+            // At 52-bit ceiling, fails closed.
+            test_install_bar1_p2p_session(
+                3,
+                GPU_GB,
+                ArchFamily::Blackwell2,
+                PA_52,
+                128 << 30,
+                95 << 30,
+            );
+            assert_eq!(bar1_p2p_info(GPU_GB), None);
+            test_deactivate_dummy_session(GPU_GB);
+        }
     }
 }

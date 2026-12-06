@@ -77,6 +77,7 @@ bool nv_rs_ga100_late_pma(void);
 u32 nv_rs_ga100_p2p_policy(void);
 bool nv_rs_ga100_force_unsafe_p2p(void);
 bool nv_rs_ga100_bar1_p2p(void);
+bool nv_rs_gb202_bar1_p2p(void);
 bool nv_rs_gsp_vmm_ipc(void);
 void nv_rs_ga100_p2p_log(u32 event_code, u16 vendor, u16 device);
 u32 nv_rs_force_p2p(void);

@@ -3773,16 +3773,27 @@ pub(crate) unsafe fn resolve_peer_transport(
     let src_fam = gpus.gpu_arch_family(src_gpu_id);
     let dst_fam = gpus.gpu_arch_family(dst_gpu_id);
 
-    // GA100 (Ampere) <-> GA100 (Ampere): strictly opt-in via ga100_bar1_p2p=1 + positive
-    // bare-metal AMD EPYC allow-list + active 1:1 physical Static BAR1 on both GSP sessions.
+    // GA100 (Ampere) <-> GA100 (Ampere) via ga100_bar1_p2p=1, OR
+    // GB202 (Blackwell2) <-> GB202 (Blackwell2) via gb202_bar1_p2p=1:
+    // strictly opt-in, homogeneous family only (rejects L4 <-> GB202 and GA100 <-> GB202),
+    // verified host-bridge policy + active 1:1 physical Static BAR1 on both GSP sessions.
     // NEVER reaches GV100 mailbox helpers!
-    if matches!(
-        (src_fam, dst_fam),
-        (Some(ArchFamily::Ampere), Some(ArchFamily::Ampere))
-    ) {
-        if !gpus.ga100_bar1_p2p {
-            return None;
+    let expected_static_fam = match (src_fam, dst_fam) {
+        (Some(ArchFamily::Ampere), Some(ArchFamily::Ampere)) => {
+            if !gpus.ga100_bar1_p2p {
+                return None;
+            }
+            Some(ArchFamily::Ampere)
         }
+        (Some(ArchFamily::Blackwell2), Some(ArchFamily::Blackwell2)) => {
+            if !gpus.gb202_bar1_p2p {
+                return None;
+            }
+            Some(ArchFamily::Blackwell2)
+        }
+        _ => None,
+    };
+    if let Some(expected_fam) = expected_static_fam {
         let decision = gpus.p2p_decision_pair(src_gpu_id, dst_gpu_id);
         if !decision.is_static_bar1_p2p() {
             return None;
@@ -3795,7 +3806,7 @@ pub(crate) unsafe fn resolve_peer_transport(
             dst_usable_fb_bytes,
             dst_session_fam,
         ) = crate::gsp_bringup::bar1_p2p_info(dst_gpu_id)?;
-        if src_session_fam != ArchFamily::Ampere || dst_session_fam != ArchFamily::Ampere {
+        if src_session_fam != expected_fam || dst_session_fam != expected_fam {
             return None;
         }
         return Some(PeerTransport::Bar1P2p {
@@ -17225,7 +17236,7 @@ unsafe fn gsp_try_execute(
                     // Cross-GPU VRAM dup (cudaIpcOpenMemHandle under peer device) gated behind
                     // ga100_bar1_p2p=1 + admitted static BAR1 transport + <64 GiB BAR1 window.
                     if let Some(mut src_mem) = routes.lookup_memory(src_client, src_obj) {
-                        if src_mem.is_video && node.gpus.ga100_bar1_p2p {
+                        if src_mem.is_video && node.gpus.static_bar1_p2p_enabled_for_gpu(src_mem.gpu_id) {
                             if !crate::gsp_bringup::has_active_session(dg) {
                                 gsp_wr_u32(top, 24, status::INVALID_STATE.0);
                                 return Some(0);
@@ -17327,10 +17338,11 @@ unsafe fn gsp_try_execute(
                 // - When `ga100_bar1_p2p=1` for cross-client (`dst_client != src_client`) or
                 //   unregistered `0x40` VRAM handles (live `cudaIpcGetMemHandle` 0x35 ->
                 //   `cudaIpcOpenMemHandle` 0x34 across processes where 0x35 lives in CPU-RM!).
+                let bar1_p2p_for_src = node.gpus.static_bar1_p2p_enabled_for_gpu(src_mem.gpu_id);
                 let local_vram_pin_dup = src_mem.is_video
                     && src_mem.phys_or_token != 0
                     && (src_mem.owns_vram_pin
-                        || (node.gpus.ga100_bar1_p2p
+                        || (bar1_p2p_for_src
                             && (dst_client != src_client || !src_mem.gsp_registered)));
                 if local_vram_pin_dup {
                     // R24: enforce Device/Subdevice parent on local/pinned VRAM dup.
@@ -17342,7 +17354,7 @@ unsafe fn gsp_try_execute(
                         gsp_wr_u32(top, 24, status::INSUFFICIENT_RESOURCES.0);
                         return Some(0);
                     }
-                    if !src_mem.gsp_registered || (node.gpus.ga100_bar1_p2p && dst_client != src_client) {
+                    if !src_mem.gsp_registered || (bar1_p2p_for_src && dst_client != src_client) {
                         src_mem.client = dst_client;
                         src_mem.object = resolved_dst;
                         src_mem.h_device = dst_parent;
@@ -17972,6 +17984,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_p2p_policy(
     force_unsafe: bool,
     dyn_bar1_p2p: bool,
     ga100_bar1_p2p: bool,
+    gb202_bar1_p2p: bool,
 ) -> i32 {
     if !valid(node) {
         return EINVAL;
@@ -17984,6 +17997,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_p2p_policy(
         .gpus
         .set_p2p_policy(mode, force_unsafe, dyn_bar1_p2p);
     (&mut *node).gpus.set_ga100_bar1_p2p(ga100_bar1_p2p);
+    (&mut *node).gpus.set_gb202_bar1_p2p(gb202_bar1_p2p);
     0
 }
 
@@ -20924,6 +20938,7 @@ mod tests {
                             iommu_mode: IommuMode::Passthrough,
                             hypervisor_type: 4,
                             hypervisor_present: false,
+                            ..GpuP2pTopo::EMPTY
                         },
                     )
                     .unwrap();
@@ -26439,6 +26454,7 @@ mod ga100_p2p_ipc_tests {
             iommu_mode: IommuMode::Passthrough,
             hypervisor_type: 4,
             hypervisor_present: false,
+            ..GpuP2pTopo::EMPTY
         }
     }
 
@@ -26809,6 +26825,7 @@ mod ga100_p2p_ipc_tests {
                 iommu_mode: IommuMode::Disabled,
                 hypervisor_type: 4,
                 hypervisor_present: false,
+                ..GpuP2pTopo::EMPTY
             };
             f.node.gpus.set_gpu_p2p_topo(0, intel).unwrap();
             f.node.gpus.set_gpu_p2p_topo(1, intel).unwrap();
