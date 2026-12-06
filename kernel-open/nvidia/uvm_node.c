@@ -49,6 +49,7 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
 extern void nv_rs_uvm_pt_pool_shutdown_locked(u32 gpu_id);
 extern bool nv_rs_gsp_fault_pending_locked(void);
 extern u32 nv_rs_gsp_fault_service_locked(void);
+extern u32 nv_rs_uvm_pt_pool_stats_read(u32 *out_gpu, u64 *out_vals, u32 cap);
 
 /* Serializes all UVM state: files, page trees, managed ranges, semaphore pools and the
  * per-GPU page-table VRAM pools (uvm_node.rs VID_PT_POOLS). Order: nv_rs_rmapi_lock (when
@@ -170,7 +171,7 @@ static int nv_rs_status_param_set(const char *val, const struct kernel_param *kp
 }
 
 /* Read-only status: the most UVM page-table pool pages in use at once in any GPU's pool since
- * load (of 4096 per pool, pt_pool.rs PT_POOL_PAGES). 0 while no pool hands out a page: always
+ * load (of 16384 per pool, pt_pool.rs PT_POOL_PAGES). 0 while no pool hands out a page: always
  * at uvm_pt_vidmem=0 (the default), also with the fb_carve_top_down placebo. Raised under
  * nv_rs_uvm_lock by uvm_node.rs pt_pool_note_in_use. */
 static unsigned int uvm_pt_pool_hwm;
@@ -182,7 +183,7 @@ module_param_cb(uvm_pt_pool_hwm, &nv_rs_uvm_pt_pool_hwm_ops, &uvm_pt_pool_hwm, 0
 __MODULE_PARM_TYPE(uvm_pt_pool_hwm, "uint");
 MODULE_PARM_DESC(uvm_pt_pool_hwm,
                  "Read-only status: most UVM page-table pool pages in use at once since load "
-                 "(of 4096 per GPU; 0 at uvm_pt_vidmem=0)");
+                 "(of 16384 per GPU; 0 at uvm_pt_vidmem=0)");
 
 void nv_rs_uvm_pt_pool_hwm_note(u32 pages)
 {
@@ -199,6 +200,41 @@ void nv_rs_uvm_pt_pool_full_once(u32 gpu_id, u64 fb_base, u32 in_use)
                  "16384 pages in use): further page tables fall back to sysmem\n",
                  gpu_id, (unsigned long long)fb_base, in_use);
 }
+
+/* Per-GPU page-table pool telemetry: "0xGPU=in_use/hwm/cap/fallbacks ..." (or "none").
+ * Takes nv_rs_uvm_lock after kernel_param_lock (nothing takes kernel_param_lock under it). */
+static int nv_rs_uvm_pt_pool_stats_get(char *buf, const struct kernel_param *kp)
+{
+    u32 gpus[16];
+    u64 vals[16 * 4];
+    u32 n;
+    u32 i;
+    int len = 0;
+
+    (void)kp;
+    mutex_lock(&nv_rs_uvm_lock);
+    n = nv_rs_uvm_pt_pool_stats_read(gpus, vals, ARRAY_SIZE(gpus));
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (n == 0)
+        return scnprintf(buf, PAGE_SIZE, "none\n");
+    for (i = 0; i < n; i++)
+        len += scnprintf(buf + len, PAGE_SIZE - len, "%s0x%08x=%llu/%llu/%llu/%llu",
+                         i ? " " : "", gpus[i],
+                         (unsigned long long)vals[i * 4U + 0U],
+                         (unsigned long long)vals[i * 4U + 1U],
+                         (unsigned long long)vals[i * 4U + 2U],
+                         (unsigned long long)vals[i * 4U + 3U]);
+    len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+    return len;
+}
+
+static const struct kernel_param_ops nv_rs_uvm_pt_pool_stats_ops = {
+    .set = nv_rs_status_param_set,
+    .get = nv_rs_uvm_pt_pool_stats_get,
+};
+module_param_cb(uvm_pt_pool_stats, &nv_rs_uvm_pt_pool_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(uvm_pt_pool_stats,
+                 "Read-only status: per-GPU UVM page-table pool in_use/hwm/cap/fallbacks");
 
 /* Read-only status: fill of the fixed GSP route and tracking tables,
  * formatted as "name=now/peak/cap" per table: now = entries a scan

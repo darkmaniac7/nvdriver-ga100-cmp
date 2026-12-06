@@ -2834,6 +2834,10 @@ struct VidPtPool {
     pages: PtPageBitmap,
     /// `PT_DIAG_POOL_FULL` was printed for this pool.
     full_noted: bool,
+    /// Most pages in use at once in this GPU pool during its session.
+    hwm: u32,
+    /// Cumulative sysmem fallback allocations when this GPU pool was full.
+    fallbacks: u64,
     /// `PT_POOL_WRITES` at the last drain of this pool's mapping by a `leaf_4k_sysmem` tree
     /// (`pt_pool_sync_if_written`); it never exceeds `PT_POOL_WRITES`.
     flushed_at: u64,
@@ -2857,6 +2861,8 @@ impl VidPtPool {
             io: ptr::null_mut(),
             pages: PtPageBitmap::new(),
             full_noted: false,
+            hwm: 0,
+            fallbacks: 0,
             flushed_at: 0,
             io_total: PtIoCounts {
                 stores: 0,
@@ -3200,6 +3206,8 @@ unsafe fn pt_pool_ensure(gpu_id: u32) -> (u64, PtVidmemMode) {
     p.io = io;
     p.pages.reset();
     p.full_noted = false;
+    p.hwm = 0;
+    p.fallbacks = 0;
     p.flushed_at = 0;
     p.io_total = PtIoCounts {
         stores: 0,
@@ -3423,6 +3431,7 @@ fn pt_pool_note_in_use(in_use: u32) {
 fn pt_pool_alloc(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
     let p = pt_pool_active(gpu_id, session)?;
     let Some(index) = p.pages.alloc() else {
+        p.fallbacks = p.fallbacks.saturating_add(1);
         if !p.full_noted {
             p.full_noted = true;
             unsafe { nv_rs_uvm_pt_pool_full_once(gpu_id, p.fb_base, p.pages.in_use()) };
@@ -3447,8 +3456,46 @@ fn pt_pool_alloc(gpu_id: u32, session: u64) -> Option<(u64, *mut c_void)> {
     // Zeroed (and drained, wmb) before any PDE can point at it.
     unsafe { nv_rs_uvm_pt_io_zero(io_page) };
     pt_pool_note_zero();
-    pt_pool_note_in_use(p.pages.in_use());
+    let in_use = p.pages.in_use();
+    if in_use > p.hwm {
+        p.hwm = in_use;
+    }
+    pt_pool_note_in_use(in_use);
     Some((pt_pool::page_addr(p.fb_base, index), io_page))
+}
+
+/// Snapshot per-GPU page-table pool telemetry (`in_use`, `hwm`, `cap`, `fallbacks`) for every
+/// populated `VID_PT_POOLS` slot (`gpu_id != 0`). Caller holds `nv_rs_uvm_lock`.
+#[no_mangle]
+pub extern "C" fn nv_rs_uvm_pt_pool_stats_read(
+    out_gpu: *mut u32,
+    out_vals: *mut u64,
+    cap: u32,
+) -> u32 {
+    if out_gpu.is_null() || out_vals.is_null() || cap == 0 {
+        return 0;
+    }
+    let pools = unsafe { &*ptr::addr_of!(VID_PT_POOLS) };
+    let mut n: u32 = 0;
+    for p in pools.iter() {
+        if p.gpu_id == 0 {
+            continue;
+        }
+        if n >= cap {
+            break;
+        }
+        let idx = n as usize;
+        unsafe {
+            *out_gpu.add(idx) = p.gpu_id;
+            let base = out_vals.add(idx * 4);
+            *base.add(0) = u64::from(p.pages.in_use());
+            *base.add(1) = u64::from(p.hwm);
+            *base.add(2) = u64::from(pt_pool::PT_POOL_PAGES);
+            *base.add(3) = p.fallbacks;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Returns a page to its pool; nothing happens once the pool is gone. Caller holds
@@ -7000,6 +7047,15 @@ mod tests {
         assert_eq!(*POOL_FULL_ONCE.lock().unwrap(), full, "once per pool");
         let diags = rmapi_node::test_trace::take_diags();
         assert_eq!(diags.iter().filter(|d| d.0 == PT_DIAG_POOL_FULL).count(), 1);
+        let mut gpus = [0u32; 4];
+        let mut vals = [0u64; 16];
+        let cnt = nv_rs_uvm_pt_pool_stats_read(gpus.as_mut_ptr(), vals.as_mut_ptr(), 4);
+        assert_eq!(cnt, 1);
+        assert_eq!(gpus[0], FAKE_POOL_GPU);
+        assert_eq!(vals[0], u64::from(pt_pool::PT_POOL_PAGES));
+        assert_eq!(vals[1], u64::from(pt_pool::PT_POOL_PAGES));
+        assert_eq!(vals[2], u64::from(pt_pool::PT_POOL_PAGES));
+        assert_eq!(vals[3], 2, "two full-pool allocation fallbacks recorded");
         drop(pool);
     }
 
