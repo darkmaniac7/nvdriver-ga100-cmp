@@ -44,11 +44,11 @@ pub const MAX_FAST_GPUS: usize = 8;
 pub const MAX_CPU_CHIDS: usize = 2048;
 const CHID_BITMAP_WORDS: usize = MAX_CPU_CHIDS / 64;
 /// Maximum concurrent GSP channels tracked for fast-path workSubmitToken resolution.
-pub const MAX_FAST_CHANNELS: usize = 1024;
+pub const MAX_FAST_CHANNELS: usize = 2048;
 /// Maximum concurrent dynamically-bound TSG engine bindings.
-pub const MAX_FAST_TSGS: usize = 512;
+pub const MAX_FAST_TSGS: usize = 1024;
 /// Maximum concurrent channel descendant engine objects (`0xc6c0`, `0xc6b5`, `0xc697`, etc.).
-pub const MAX_FAST_DESCENDANTS: usize = 2048;
+pub const MAX_FAST_DESCENDANTS: usize = 4096;
 
 const CH_FLAG_CHID_AUTH: u8 = 1 << 0;
 const CH_FLAG_CHID_CPU_OWNED: u8 = 1 << 1;
@@ -1593,11 +1593,12 @@ mod tests {
         // 2) Full MAX_FAST_CHANNELS table refuses alloc_chid_for_channel instead of leaking a ChID.
         let cli = 0xc1d0_9999;
         for k in 0..MAX_FAST_CHANNELS {
+            let g = gpu + ((k / (MAX_CPU_CHIDS - 1)) as u32) * 0x100;
             let h = 0x7000_0000 + (k as u32) + 1;
             let c = st
-                .alloc_chid_for_channel(gpu, cli, h)
+                .alloc_chid_for_channel(g, cli, h)
                 .expect("slot available");
-            assert!(st.track_channel(cli, h, gpu, 0, 0x80, c, 0, true, true, false, true));
+            assert!(st.track_channel(cli, h, g, 0, 0x80, c, 0, true, true, false, true));
         }
         assert_eq!(st.alloc_chid_for_channel(gpu, cli, 0x7000_ffff), None);
         st.remove_client(cli, &[]);

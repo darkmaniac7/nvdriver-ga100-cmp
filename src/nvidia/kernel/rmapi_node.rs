@@ -1292,6 +1292,10 @@ struct GspGpuRuntimeMeta {
     ce_sysmem_write_mask: u32,
     ce_pce_masks: [u32; 20],
     engine_to_runlist: [u8; 64],
+    vf_err_cont_probed: bool,
+    vf_err_cont_status: u32,
+    vf_err_cont_ecc_mask: u32,
+    vf_err_cont_nvlink_mask: u32,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1314,6 +1318,10 @@ impl GspGpuRuntimeMeta {
         ce_sysmem_write_mask: 0,
         ce_pce_masks: [0u32; 20],
         engine_to_runlist: [0xff; 64],
+        vf_err_cont_probed: false,
+        vf_err_cont_status: 0,
+        vf_err_cont_ecc_mask: 0,
+        vf_err_cont_nvlink_mask: 0,
     };
 
     fn reset_in_place(&mut self) {
@@ -1342,6 +1350,10 @@ impl GspGpuRuntimeMeta {
             self.engine_to_runlist[i] = core::hint::black_box(0xffu8);
             i += 1;
         }
+        self.vf_err_cont_probed = false;
+        self.vf_err_cont_status = 0;
+        self.vf_err_cont_ecc_mask = 0;
+        self.vf_err_cont_nvlink_mask = 0;
     }
 }
 
@@ -1875,7 +1887,7 @@ impl GspGrTsgCtxBufs {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const MAX_GSP_GR_TSG_BUFS: usize = 256;
+const MAX_GSP_GR_TSG_BUFS: usize = 1024;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GSP_GR_GLOBAL_BUFS: [GspGrGlobalCtxBufs; 8] = [GspGrGlobalCtxBufs::EMPTY; 8];
 #[cfg(not(nv_rs_edu_guest))]
@@ -1898,7 +1910,7 @@ static mut GSP_GR_TSG_BUFS: [GspGrTsgCtxBufs; MAX_GSP_GR_TSG_BUFS] =
 /// appends at it, and the lookups and the per-channel, per-key (each client-managed GR retain),
 /// per-client and per-GPU clears (the routed RM_FREE path among them) stop at it.
 #[cfg(not(nv_rs_edu_guest))]
-const MAX_GSP_CTX_BUFS: usize = 1024;
+const MAX_GSP_CTX_BUFS: usize = 2048;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GSP_CTX_BUFS: [GspCtxBufEntry; MAX_GSP_CTX_BUFS] =
     [GspCtxBufEntry::EMPTY; MAX_GSP_CTX_BUFS];
@@ -1944,11 +1956,11 @@ const CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD: u32 = 0x0000_3d0b;
 const CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD: u32 = 0x0000_3d0c;
 
 #[cfg(not(nv_rs_edu_guest))]
-const MAX_GSP_EXPORT_FDS: usize = 256;
+const MAX_GSP_EXPORT_FDS: usize = 512;
 #[cfg(not(nv_rs_edu_guest))]
 const MAX_GSP_EXPORT_SLOTS: usize = 2048;
 #[cfg(not(nv_rs_edu_guest))]
-const MAX_GSP_PEER_DMA_MAPS: usize = 256;
+const MAX_GSP_PEER_DMA_MAPS: usize = 512;
 // F10/dF1: per-principal (user_ns_inum, euid) caps for non-admin callers so opening multiple
 // /dev/nvidiactl fds cannot bypass quotas or starve admins, while allowing full 512-object
 // 0x3d0b batches for NCCL VMM IPC.
@@ -10693,6 +10705,76 @@ unsafe fn gsp_promote_channel_ctx(
     st
 }
 
+/// Queries GSP-RM once per session for `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK`
+/// (`0x90e6_0102`, 8 bytes) using an ephemeral internal `0x90e6` handle under the GPU's internal subdevice,
+/// and caches `(status, eccMask, nvlinkMask)` in `GspGpuRuntimeMeta`.
+/// Keeps user `0x90e6` handles 100% local for BAR0+0 PMC mapping while returning exact hardware ECC/NVLink
+/// `NV_VIRTUAL_FUNCTION_ERR_CONT` masks on live GSP GPUs (e.g. A100 `0x20b5` with HW ECC enabled).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn gsp_query_vf_err_cont_intr_mask(gpu_id: u32) -> (u32, u32, u32) {
+    use nv_rs_core::rmapi::gsp_ctrl_cache::CMD_MASTER_GET_VF_ERROR_CONT_INTR_MASK;
+    use nv_rs_core::rmapi::memory::CLASS_SUBDEVICE_MASTER;
+    use nv_rs_core::rmapi::status;
+
+    const H_INT_SUBDEV_MASTER: u32 = 0x5253_90e6;
+
+    let (h_client, h_subdev) = {
+        let Some(meta) = gsp_gpu_meta(gpu_id) else {
+            return (status::NOT_SUPPORTED.0, 0, 0);
+        };
+        if meta.vf_err_cont_probed {
+            return (
+                meta.vf_err_cont_status,
+                meta.vf_err_cont_ecc_mask,
+                meta.vf_err_cont_nvlink_mask,
+            );
+        }
+        if meta.h_internal_client == 0 || meta.h_internal_subdevice == 0 {
+            return (status::NOT_SUPPORTED.0, 0, 0);
+        }
+        (meta.h_internal_client, meta.h_internal_subdevice)
+    };
+
+    let mut alloc_top = [0u8; 0x20];
+    gsp_wr_u32(&mut alloc_top, 0x00, h_client);
+    gsp_wr_u32(&mut alloc_top, 0x04, h_subdev);
+    gsp_wr_u32(&mut alloc_top, 0x08, H_INT_SUBDEV_MASTER);
+    gsp_wr_u32(&mut alloc_top, 0x0c, CLASS_SUBDEVICE_MASTER);
+    let alloc_st = crate::gsp_bringup::forward_escape(gpu_id, 0x2b, &mut alloc_top, &mut [])
+        .unwrap_or(status::INVALID_STATE);
+    if alloc_st != status::OK {
+        return (alloc_st.0, 0, 0);
+    }
+
+    let mut ctrl_top = [0u8; 0x20];
+    let mut ctrl_params = [0u8; 8];
+    gsp_wr_u32(&mut ctrl_top, 0x00, h_client);
+    gsp_wr_u32(&mut ctrl_top, 0x04, H_INT_SUBDEV_MASTER);
+    gsp_wr_u32(&mut ctrl_top, 0x08, CMD_MASTER_GET_VF_ERROR_CONT_INTR_MASK);
+    gsp_wr_u32(&mut ctrl_top, 0x18, 8);
+    let ctrl_st = crate::gsp_bringup::forward_escape(gpu_id, 0x2a, &mut ctrl_top, &mut ctrl_params)
+        .unwrap_or(status::INVALID_STATE);
+    let ecc_mask = gsp_rd_u32(&ctrl_params, 0);
+    let nvlink_mask = gsp_rd_u32(&ctrl_params, 4);
+
+    let mut free_top = [0u8; 0x10];
+    gsp_wr_u32(&mut free_top, 0x00, h_client);
+    gsp_wr_u32(&mut free_top, 0x04, h_subdev);
+    gsp_wr_u32(&mut free_top, 0x08, H_INT_SUBDEV_MASTER);
+    let _ = crate::gsp_bringup::forward_escape(gpu_id, 0x29, &mut free_top, &mut []);
+
+    if ctrl_st == status::OK || ctrl_st == status::NOT_SUPPORTED {
+        if let Some(meta) = gsp_gpu_meta_mut(gpu_id) {
+            meta.vf_err_cont_probed = true;
+            meta.vf_err_cont_status = ctrl_st.0;
+            meta.vf_err_cont_ecc_mask = ecc_mask;
+            meta.vf_err_cont_nvlink_mask = nvlink_mask;
+        }
+    }
+    (ctrl_st.0, ecc_mask, nvlink_mask)
+}
+
 /// Sends `NV2080_CTRL_CMD_GPU_EVICT_CTX` (`0x2080_012c`, 20 bytes) to GSP-RM on channel stop.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -15522,6 +15604,40 @@ unsafe fn gsp_exec_control(
 
     if let Some(rc) = gsp_exec_os_unix_fd_control(node, call, routes, cmd, h_client, top, params) {
         return Some(rc);
+    }
+
+    // Serve 0x90e6_0102 (NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK) for
+    // locally-owned 0x90e6 handles on live GSP GPUs (required by CUDA cuInit when HW ECC is on).
+    if cmd == nv_rs_core::rmapi::gsp_ctrl_cache::CMD_MASTER_GET_VF_ERROR_CONT_INTR_MASK {
+        if let Some(obj) = node.server.object(h_client, h_object) {
+            if obj.class == nv_rs_core::rmapi::memory::CLASS_SUBDEVICE_MASTER {
+                if let Some(gpu_id) = node
+                    .classes
+                    .find(h_client, h_object)
+                    .map(|e| e.gpu_id)
+                    .filter(|&g| g != 0)
+                {
+                    if crate::gsp_bringup::has_active_session(gpu_id) {
+                        if node.server.client_owner(h_client) != Some(call.caller.owner) {
+                            gsp_wr_u32(top, 28, status::INVALID_CLIENT.0);
+                            return Some(0);
+                        }
+                        if params.len() < 8 {
+                            gsp_wr_u32(top, 28, status::INVALID_PARAM_STRUCT.0);
+                            return Some(0);
+                        }
+                        gsp_sync_static_info(node, gpu_id);
+                        let (st, ecc_mask, nvlink_mask) = gsp_query_vf_err_cont_intr_mask(gpu_id);
+                        if st == status::OK.0 {
+                            gsp_wr_u32(params, 0, ecc_mask);
+                            gsp_wr_u32(params, 4, nvlink_mask);
+                        }
+                        gsp_wr_u32(top, 28, st);
+                        return Some(0);
+                    }
+                }
+            }
+        }
     }
 
     // Populate real monotonic CPU/GPU timestamps for CPU-side 0x2080_0406 on live GSP GPUs.

@@ -26,7 +26,7 @@ use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 /// Maximum `(gpu_id, hClient)` mirrored root pairs tracked concurrently.
-pub const MAX_GSP_CLIENTS: usize = 128;
+pub const MAX_GSP_CLIENTS: usize = 512;
 /// Maximum `(hClient, hObject) -> (gpu_id, hClass)` GSP-owned handles tracked concurrently.
 pub const MAX_GSP_OBJECTS: usize = 16384;
 /// Maximum distinct GSP-RM GPUs a single client can target concurrently.
@@ -34,13 +34,13 @@ pub const MAX_CLIENT_GPUS: usize = 8;
 /// Maximum GSP-tracked memory allocations (VIDMEM `0x40` + host sysmem `0x3e`/`0x71`).
 pub const MAX_GSP_MEMORIES: usize = 8192;
 /// Maximum GSP-tracked GPFIFO channels (`0xc56f` etc.) for UVM channel retention.
-pub const MAX_GSP_CHANNELS: usize = 1024;
+pub const MAX_GSP_CHANNELS: usize = 2048;
 /// Maximum GSP-tracked TSG channel groups (`0xa06c`) with promoted fault method buffers.
-pub const MAX_GSP_TSGS: usize = 512;
+pub const MAX_GSP_TSGS: usize = 1024;
 /// Maximum GSP-tracked `0x90f1` VA spaces for UVM `SET_PAGE_DIRECTORY` / `UNSET_PAGE_DIRECTORY`.
-pub const MAX_GSP_VASPACES: usize = 128;
+pub const MAX_GSP_VASPACES: usize = 1024;
 /// Maximum GSP-tracked `0x2080` subdevice-to-device ancestry links.
-pub const MAX_GSP_SUBDEVICES: usize = 512;
+pub const MAX_GSP_SUBDEVICES: usize = 1024;
 /// Maximum active BAR1 CPU mappings of GSP-owned `0x40` video memory objects.
 pub const MAX_GSP_BAR1_MAPS: usize = 1024;
 /// Maximum concurrent CPU-RM contiguous `0x40` VIDMEM allocations tracked per driver.
