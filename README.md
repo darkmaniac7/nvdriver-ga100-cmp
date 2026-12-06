@@ -93,6 +93,15 @@ Verified end-to-end on an 8-GPU dual-socket PCIe Gen4 x16 server with `gsp_abi=6
   - `TP8` dual-socket all 8 A100s (`Hier2D_FP32`): passes adversarial FP32 cancellation and `20/20` mutating CUDA Graph replays across decode and prefill with `0` RMAPI warnings.
 - **Clean 8-GPU Teardown:** `8/8` hardware CE background scrub sweeps (`0` failures, `0` unscrubbed bytes) and clean `unbind` + `rmmod` with `0` kernel warnings and `0` unexpected Xids.
 
+### Blackwell GB202 (`RTX PRO 6000`) & Unified GA100 CE Page-Table Writer + BAR1 P2P
+
+This unified branch runs a single `nvidia_rs.ko` binary across both **Ampere GA100** (`A100` / `CMP 170HX`) and **Blackwell GB202** (`RTX PRO 6000 Blackwell`) GPUs:
+
+- **Opt-In Copy Engine VRAM Page-Table Writer (`uvm_pt_ce_write=1`):** Replaces CPU BAR1 loops for bulk 4 KiB VRAM page-table updates with dedicated Copy Engine DMA batches, reducing bulk PTE writes from hundreds of milliseconds to milliseconds with automatic per-GPU fallback tracking:
+  - **RTX PRO 6000 Blackwell (GB202, PCIe passthrough, `vram_scrub_ce_gb202=1 uvm_pt_vidmem=1 uvm_pt_ce_write=1 sysmem_large_pte=2`):** `7,201` CE DMA page-table writes (`29.07 MB` in `14.93 ms`, `1.95 GB/s`, `0` fallbacks), `26.14 / 28.19 GB/s` pinned PCIe H2D/D2H, `7.24 s` standard / `10.08 s` large AI workload pass, 8 GiB VRAM residue check pass, UAF fault isolation pass, `0` leaks, `0` unexpected Xids, and clean full-GPU restore.
+  - **8x Native A100 80 GB PCIe (GA100, `uvm_pt_vidmem=4 uvm_pt_ce_write=1 ga100_bar1_p2p=1 gsp_vmm_ipc=1 fb_carve_top_down=1 sysmem_large_pte=2`):** `565,355` CE DMA page-table writes across all 8 GPUs (`2.32 GB` of 4 KiB VRAM page tables in `249.8 ms` aggregate, `9.27 GB/s`, `0` fallbacks across all 8 GPUs), 8-process simultaneous `148 GiB` host-KV pin (`36.47 s` 4 KiB / `23.44 s` 2 MiB THP), `26.30 / 26.37 GB/s` Gen4 H2D/D2H with exact DMA integrity, `0` RMAPI warnings, `0` Xids, and `8/8` verified unloads.
+- **Blackwell GB202 MMU V3 Static BAR1 P2P (`gb202_bar1_p2p=1`, `gsp_vmm_ipc=1`):** Unified alongside GA100 MMU V2 BAR1 P2P with MMU V3 4K/64K/2M/512M peer PTEs, 52-bit physical address reach, homogeneous `(Blackwell2, Blackwell2)` / `(Ampere, Ampere)` peer gating (automatically excluding heterogeneous Ada/L4 or cross-family peers), and WPR2 bounds clamping.
+
 ### Quick Start for GA100 / CMP 170HX
 
 ```sh
