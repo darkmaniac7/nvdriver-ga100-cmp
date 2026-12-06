@@ -167,6 +167,7 @@ EXPECT = [
     ("fb_carve_top_down", "uint", "0 (0x0)", "0444", "top-down FB carving mode"),
     ("uvm_pt_vidmem_resolved", "uint", "0 (0x0)", "0444", "resolved uvm_pt_vidmem status"),
     ("uvm_pt_pool_hwm", "uint", "0 (0x0)", "0444", "read-only UVM page-table pool peak pages"),
+    ("uvm_pt_pool_stats", "?", "?", "0444", "read-only per-GPU UVM page-table pool in_use/hwm/cap/fallbacks"),
     ("gsp_route_hwm", "string", "?", "0444", "read-only GSP route and tracking table fill"),
     ("vram_scrub_sync_split", "uint", "0 (0x0)", "0444", "synchronous CE scrub split size"),
     ("vram_scrub_bg_hold_ms", "uint", "0 (0x0)", "0444", "background CE scrub holdoff ms"),
@@ -223,7 +224,7 @@ ABSENT = [
     ("gsp_seq_legacy_poll", "seqpoll diagnostics not merged"),
 ]
 
-EXPECTED_TOTAL_PARAMS = 77
+EXPECTED_TOTAL_PARAMS = 78
 
 
 def main():
