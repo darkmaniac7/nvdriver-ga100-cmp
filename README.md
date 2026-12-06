@@ -101,6 +101,14 @@ This unified branch runs a single `nvidia_rs.ko` binary across both **Ampere GA1
   - **RTX PRO 6000 Blackwell (GB202, PCIe passthrough, `vram_scrub_ce_gb202=1 uvm_pt_vidmem=1 uvm_pt_ce_write=1 sysmem_large_pte=2`):** `7,201` CE DMA page-table writes (`29.07 MB` in `14.93 ms`, `1.95 GB/s`, `0` fallbacks), `26.14 / 28.19 GB/s` pinned PCIe H2D/D2H, `7.24 s` standard / `10.08 s` large AI workload pass, 8 GiB VRAM residue check pass, UAF fault isolation pass, `0` leaks, `0` unexpected Xids, and clean full-GPU restore.
   - **8x Native A100 80 GB PCIe (GA100, `uvm_pt_vidmem=4 uvm_pt_ce_write=1 ga100_bar1_p2p=1 gsp_vmm_ipc=1 fb_carve_top_down=1 sysmem_large_pte=2`):** `565,355` CE DMA page-table writes across all 8 GPUs (`2.32 GB` of 4 KiB VRAM page tables in `249.8 ms` aggregate, `9.27 GB/s`, `0` fallbacks across all 8 GPUs), 8-process simultaneous `148 GiB` host-KV pin (`36.47 s` 4 KiB / `23.44 s` 2 MiB THP), `26.30 / 26.37 GB/s` Gen4 H2D/D2H with exact DMA integrity, `0` RMAPI warnings, `0` Xids, and `8/8` verified unloads.
 - **Blackwell GB202 MMU V3 Static BAR1 P2P (`gb202_bar1_p2p=1`, `gsp_vmm_ipc=1`):** Unified alongside GA100 MMU V2 BAR1 P2P with MMU V3 4K/64K/2M/512M peer PTEs, 52-bit physical address reach, homogeneous `(Blackwell2, Blackwell2)` / `(Ampere, Ampere)` peer gating (automatically excluding heterogeneous Ada/L4 or cross-family peers), and WPR2 bounds clamping.
+  - **Live 2x RTX PRO 6000 Blackwell Peer-to-Peer Qualification (PCIe passthrough, `gb202_bar1_p2p=1 uvm_pt_ce_write=1`):** Both GPUs bound simultaneously with exact bidirectional SM direct peer writes and Copy Engine peer copies from `4 KiB` through `64 MiB`, `276` CE-PT ops per GPU (`0` fallbacks), `0` host IOMMU faults, `0` PCIe AER errors, `0` Xids, and clean full-GPU restore:
+
+| Payload | Stock Driver (fwd / rev, GB/s) | **`nvidia_rs.ko` Unified (fwd / rev, GB/s)** |
+|---|---:|---:|
+| `4 KiB` | `0.46 / 0.69` | `0.39 / 0.54` |
+| `64 KiB` | `4.83 / 6.87` | `5.16 / 6.24` |
+| `2 MiB` | `25.08 / 26.37` | `24.07 / 25.36` |
+| **`64 MiB` (32 reps)** | `27.54 / 27.35` | **`28.09 / 28.18`** (`+2.0% / +3.0%`) |
 
 ### Quick Start for GA100 / CMP 170HX
 
