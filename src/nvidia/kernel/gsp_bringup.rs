@@ -4754,9 +4754,11 @@ fn session_is_shutdown_lockfree(gpu_id: u32) -> bool {
 #[no_mangle]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_all(requested_ndiv: u32) -> i32 {
-    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_ddll(
+    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_ceiling(
         requested_ndiv,
         crate::ga100_platform_hooks::nv_rs_ga100_hbm_ddll(),
+        true,
+        nv_rs_core::gpu::ga100_platform::GA100_HBM2E_NDIV_MAX,
     ) {
         return err.to_errno();
     }
@@ -4771,10 +4773,11 @@ pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_all(requested_ndiv: u32) -> i32 {
             if s.is_active() && !s.is_shutdown() && !s.pci.is_null() && !s.workspace.is_null() {
                 let ws = &*s.workspace;
                 if let Some(ctrl) = ws.ga100_hbm_ctrl {
-                    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_policy(
+                    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_ceiling(
                         requested_ndiv,
                         ctrl.ddll_enabled,
                         ctrl.ecc_enabled,
+                        ctrl.max_ddll_ndiv(),
                     ) {
                         if precheck_err == 0 {
                             precheck_err = err.to_errno();
@@ -4837,9 +4840,11 @@ pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_all(requested_ndiv: u32) -> i32 {
 #[no_mangle]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_gpu(gpu_id: u32, requested_ndiv: u32) -> i32 {
-    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_ddll(
+    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_ceiling(
         requested_ndiv,
         crate::ga100_platform_hooks::nv_rs_ga100_hbm_ddll(),
+        true,
+        nv_rs_core::gpu::ga100_platform::GA100_HBM2E_NDIV_MAX,
     ) {
         return err.to_errno();
     }

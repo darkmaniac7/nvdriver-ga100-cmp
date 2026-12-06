@@ -34,7 +34,7 @@
 /// One page-table page (PDE3/PDE2/PDE1/PDE0/PTE tables are all 4 KiB in MMU v2).
 pub const PT_PAGE_BYTES: u64 = 0x1000;
 /// FB chunk taken per GPU on first use.
-pub const PT_POOL_BYTES: u64 = 16 << 20;
+pub const PT_POOL_BYTES: u64 = 64 << 20;
 /// Alignment requested for the chunk.
 pub const PT_POOL_ALIGN: u64 = 2 << 20;
 /// Page-table pages in one chunk.
@@ -420,7 +420,7 @@ pub const fn pool_possible(raw: u32, carve_top_down: bool) -> bool {
         )
 }
 
-/// Allocation bitmap of one chunk (`PT_POOL_PAGES` bits, 512 bytes).
+/// Allocation bitmap of one chunk (`PT_POOL_PAGES` bits, 2048 bytes).
 ///
 /// Kernel callers keep it in a static and use it in place: it is never moved or returned by
 /// value (a 0.5 KiB copy would be lowered to `memcpy`).
@@ -548,9 +548,9 @@ mod tests {
 
     #[test]
     fn geometry() {
-        assert_eq!(PT_POOL_PAGES, 4096);
-        assert_eq!(WORDS, 64);
-        assert_eq!(core::mem::size_of::<[u64; WORDS]>(), 512);
+        assert_eq!(PT_POOL_PAGES, 16384);
+        assert_eq!(WORDS, 256);
+        assert_eq!(core::mem::size_of::<[u64; WORDS]>(), 2048);
         assert_eq!(PT_POOL_BYTES % PT_POOL_ALIGN, 0);
     }
 
@@ -639,8 +639,8 @@ mod tests {
     fn page_addresses_round_trip() {
         let base = 0x4_0020_0000u64;
         assert_eq!(page_addr(base, 0), base);
-        assert_eq!(page_addr(base, 4095), base + PT_POOL_BYTES - PT_PAGE_BYTES);
-        for i in [0u32, 1, 63, 64, 2048, 4095] {
+        assert_eq!(page_addr(base, PT_POOL_PAGES - 1), base + PT_POOL_BYTES - PT_PAGE_BYTES);
+        for i in [0u32, 1, 63, 64, 2048, 4095, 8192, PT_POOL_PAGES - 1] {
             assert_eq!(page_index(base, page_addr(base, i)), Some(i));
         }
         assert_eq!(page_index(base, base - PT_PAGE_BYTES), None);

@@ -957,7 +957,9 @@ pub const GA100_HBM_NDIV_MAX_NO_DDLL: u8 = 54; // 1458 MHz highest verified DDLL
 pub const GA100_HBM_NDIV_MAX_NO_ECC: u8 = 54; // 1458 MHz highest verified ECC-off bit-exact rung
 pub const GA100_HBM_NDIV_LLM_SAFE: u8 = 55; // 1485 MHz conservative LLM preset
 pub const GA100_HBM_NDIV_LLM_PERF: u8 = 56; // 1512 MHz A100-80G / high-BW LLM preset
-pub const GA100_HBM_NDIV_MAX: u8 = 57; // 1539 MHz hard safety ceiling (cliff at 58)
+pub const GA100_HBM_NDIV_MAX: u8 = 57; // 1539 MHz hard HBM2 safety ceiling (cliff at 58)
+pub const GA100_HBM2E_STOCK_NDIV: u8 = 56; // 1512 MHz stock HBM2e (A100 80GB PCIe)
+pub const GA100_HBM2E_NDIV_MAX: u8 = 68; // 1836 MHz certified HBM2e ECC-on ceiling (A100 80GB)
 
 /// GA100 has 24 FBPA channels (12 FBPs x 2 channels), strided by `0x4000` from `0x0090_0000`.
 pub const GA100_FBPA_CHANNEL_COUNT: usize = 24;
@@ -1467,16 +1469,17 @@ impl Ga100HbmPllPlan {
     /// - `> 54` when `!ddll_enabled` -> `Err(HbmPllError::NdivOutOfRange { requested })` (`-EINVAL`)
     /// - `> 54` when `ddll_enabled && !ecc_enabled` -> `Err(HbmPllError::NdivRequiresEcc { requested })` (`-EINVAL`)
     /// - Otherwise (`36..=54`, or `55..=57` with `ddll_enabled && ecc_enabled`) -> `Ok(Some(ndiv))`
-    pub const fn validate_ndiv_with_policy(
+    pub const fn validate_ndiv_with_ceiling(
         requested: u32,
         ddll_enabled: bool,
         ecc_enabled: bool,
+        max_ndiv: u8,
     ) -> Result<Option<u8>, HbmPllError> {
         if requested == 0 {
             return Ok(None);
         }
         let ddll_max = if ddll_enabled {
-            GA100_HBM_NDIV_MAX as u32
+            max_ndiv as u32
         } else {
             GA100_HBM_NDIV_MAX_NO_DDLL as u32
         };
@@ -1487,6 +1490,14 @@ impl Ga100HbmPllPlan {
             return Err(HbmPllError::NdivRequiresEcc { requested });
         }
         Ok(Some(requested as u8))
+    }
+
+    pub const fn validate_ndiv_with_policy(
+        requested: u32,
+        ddll_enabled: bool,
+        ecc_enabled: bool,
+    ) -> Result<Option<u8>, HbmPllError> {
+        Self::validate_ndiv_with_ceiling(requested, ddll_enabled, ecc_enabled, GA100_HBM_NDIV_MAX)
     }
 
     /// Strict bounds check for `ga100_hbm_ndiv` respecting `ga100_hbm_ddll` (per-GPU ECC checked
@@ -2208,9 +2219,22 @@ impl Ga100HbmRuntimeController {
 
     /// Highest manual NDIV permitted under this controller DDLL + ECC policy (`57` only when
     /// both `ddll_enabled` and `ecc_enabled` are true; `54` otherwise).
+    /// True for HBM2e A100 80GB SKUs whose boot NDIV is at least 56 (1512 MHz) and not an HBM2 CMP override.
+    pub const fn is_hbm2e(&self) -> bool {
+        self.boot_coeff.ndiv() >= GA100_HBM2E_STOCK_NDIV && self.sku_stock_ndiv == 0
+    }
+
+    pub const fn max_ddll_ndiv(&self) -> u8 {
+        if self.is_hbm2e() {
+            GA100_HBM2E_NDIV_MAX
+        } else {
+            GA100_HBM_NDIV_MAX
+        }
+    }
+
     pub const fn max_allowed_ndiv(&self) -> u8 {
         if self.ddll_enabled && self.ecc_enabled {
-            GA100_HBM_NDIV_MAX
+            self.max_ddll_ndiv()
         } else {
             GA100_HBM_NDIV_MAX_NO_ECC
         }
@@ -2226,10 +2250,11 @@ impl Ga100HbmRuntimeController {
         io: &mut M,
         requested_ndiv: u32,
     ) -> Result<Option<HbmPllExecutionReport>, HbmPllExecError> {
-        let (effective_ndiv, is_restore) = match Ga100HbmPllPlan::validate_ndiv_with_policy(
+        let (effective_ndiv, is_restore) = match Ga100HbmPllPlan::validate_ndiv_with_ceiling(
             requested_ndiv,
             self.ddll_enabled,
             self.ecc_enabled,
+            self.max_ddll_ndiv(),
         ) {
                 Ok(Some(v)) => (v, false),
                 Ok(None) => (self.restore_target_ndiv(), true),
@@ -2265,14 +2290,16 @@ impl Ga100HbmRuntimeController {
             )
             .map(Some)
         } else {
-            Ga100HbmPllPlan::build(
+            Ga100HbmPllPlan::build_checked(
                 self.boot0,
                 bcast_plm,
                 self.active_coeff.0,
                 self.active_fbpa_mask,
-                effective_ndiv as u32,
+                requested_ndiv,
+                effective_ndiv,
                 self.write_mode,
             )
+            .map(Some)
         };
         let plan = match plan_res {
             Ok(Some(p)) => p.with_lock_poll_iters(self.lock_poll_iters),
@@ -2420,10 +2447,11 @@ impl Ga100HbmRuntimeController {
         if !verify_live_before_noop {
             return self.apply_runtime_ndiv(io, requested_ndiv);
         }
-        let effective_ndiv = match Ga100HbmPllPlan::validate_ndiv_with_policy(
+        let effective_ndiv = match Ga100HbmPllPlan::validate_ndiv_with_ceiling(
             requested_ndiv,
             self.ddll_enabled,
             self.ecc_enabled,
+            self.max_ddll_ndiv(),
         ) {
                 Ok(Some(v)) => v,
                 Ok(None) => self.restore_target_ndiv(),
@@ -4002,6 +4030,18 @@ mod tests {
         assert_eq!(Ga100HbmPllPlan::validate_ndiv(55), Ok(Some(55)));
         assert_eq!(Ga100HbmPllPlan::validate_ndiv(56), Ok(Some(56)));
         assert_eq!(Ga100HbmPllPlan::validate_ndiv(57), Ok(Some(57)));
+        assert_eq!(
+            Ga100HbmPllPlan::validate_ndiv_with_ceiling(68, true, true, GA100_HBM2E_NDIV_MAX),
+            Ok(Some(68))
+        );
+        assert!(matches!(
+            Ga100HbmPllPlan::validate_ndiv_with_ceiling(69, true, true, GA100_HBM2E_NDIV_MAX),
+            Err(HbmPllError::NdivOutOfRange { requested: 69 })
+        ));
+        assert!(matches!(
+            Ga100HbmPllPlan::validate_ndiv_with_ceiling(68, true, false, GA100_HBM2E_NDIV_MAX),
+            Err(HbmPllError::NdivRequiresEcc { requested: 68 })
+        ));
 
         for bad in [1u32, 35, 58, 60, 100, u32::MAX] {
             let err = Ga100HbmPllPlan::validate_ndiv(bad).unwrap_err();

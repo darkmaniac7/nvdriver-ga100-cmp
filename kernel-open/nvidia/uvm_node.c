@@ -196,7 +196,7 @@ void nv_rs_uvm_pt_pool_hwm_note(u32 pages)
 void nv_rs_uvm_pt_pool_full_once(u32 gpu_id, u64 fb_base, u32 in_use)
 {
     pr_info_once("nvidia_rs: uvm_pt_vidmem page-table pool full on gpu=0x%08x (FB 0x%llx, %u of "
-                 "4096 pages in use): further page tables fall back to sysmem\n",
+                 "16384 pages in use): further page tables fall back to sysmem\n",
                  gpu_id, (unsigned long long)fb_base, in_use);
 }
 

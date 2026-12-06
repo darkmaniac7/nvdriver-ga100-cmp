@@ -1639,7 +1639,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
             while (pinned < count) {
                 u64 remain = count - pinned;
-                int chunk = remain > 1024 ? 1024 : (int)remain;
+                int chunk = remain > 16384 ? 16384 : (int)remain;
                 int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
                                               chunk, gup_flags, &alloc->pages[pinned]);
                 if (got <= 0) {
@@ -4330,11 +4330,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
+            u32 psize = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
             if (st != 0 && cmd != 0x2080182a && (unlikely(gsp_debug) || st != 0x56)) {
                 u32 p0 = (params && length >= 4) ? *(u32 *)params : 0;
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x plen=%zu p0=0x%x\n",
-                                    cmd, st, length, p0);
+                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u plen=%zu p0=0x%x\n",
+                                    cmd, st, psize, length, p0);
             }
         }
     }

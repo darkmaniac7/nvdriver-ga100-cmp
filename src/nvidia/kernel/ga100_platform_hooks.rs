@@ -535,10 +535,11 @@ pub fn apply_ga100_hbm_on_session(
     requested_ndiv: u32,
     was_locked_out: bool,
 ) -> Result<Option<HbmPllExecutionReport>, (i32, bool)> {
-    if let Err(err) = Ga100HbmPllPlan::validate_ndiv_with_policy(
+    if let Err(err) = Ga100HbmPllPlan::validate_ndiv_with_ceiling(
         requested_ndiv,
         ctrl.ddll_enabled,
         ctrl.ecc_enabled,
+        ctrl.max_ddll_ndiv(),
     ) {
         if matches!(err, HbmPllError::NdivRequiresEcc { .. }) {
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
