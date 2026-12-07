@@ -28,11 +28,11 @@ use nv_rs_abi::NvStatus;
 /// Maximum `(gpu_id, hClient)` mirrored root pairs tracked concurrently.
 pub const MAX_GSP_CLIENTS: usize = 512;
 /// Maximum `(hClient, hObject) -> (gpu_id, hClass)` GSP-owned handles tracked concurrently.
-pub const MAX_GSP_OBJECTS: usize = 16384;
+pub const MAX_GSP_OBJECTS: usize = 32768;
 /// Maximum distinct GSP-RM GPUs a single client can target concurrently.
 pub const MAX_CLIENT_GPUS: usize = 8;
 /// Maximum GSP-tracked memory allocations (VIDMEM `0x40` + host sysmem `0x3e`/`0x71`).
-pub const MAX_GSP_MEMORIES: usize = 8192;
+pub const MAX_GSP_MEMORIES: usize = 16384;
 /// Maximum GSP-tracked GPFIFO channels (`0xc56f` etc.) for UVM channel retention.
 pub const MAX_GSP_CHANNELS: usize = 2048;
 /// Maximum GSP-tracked TSG channel groups (`0xa06c`) with promoted fault method buffers.
@@ -44,7 +44,7 @@ pub const MAX_GSP_SUBDEVICES: usize = 1024;
 /// Maximum active BAR1 CPU mappings of GSP-owned `0x40` video memory objects.
 pub const MAX_GSP_BAR1_MAPS: usize = 1024;
 /// Maximum concurrent CPU-RM contiguous `0x40` VIDMEM allocations tracked per driver.
-pub const MAX_GSP_FB_ALLOCS: usize = 8192;
+pub const MAX_GSP_FB_ALLOCS: usize = 16384;
 
 /// NVOS21/NVOS64 root client classes.
 pub const CLASS_DEVICE: u32 = 0x0080;
@@ -4785,15 +4785,15 @@ pub enum FbUnpin {
 }
 
 /// Power-of-two open-addressing hash table capacity for active FB allocations
-/// (<= 50% load factor at `MAX_GSP_FB_ALLOCS` = 8192).
-const GSP_FB_ALLOC_BUCKETS: usize = 16384;
+/// (<= 50% load factor at `MAX_GSP_FB_ALLOCS` = 16384).
+const GSP_FB_ALLOC_BUCKETS: usize = 32768;
 const GSP_FB_ALLOC_MASK: usize = GSP_FB_ALLOC_BUCKETS - 1;
 /// Pool of disjoint free-extent nodes across all GPUs. After [`GspFbAllocator::compact_join`] a
 /// region holds at most (its live allocations) + 1 + 2 x (its special extents) free extents
 /// (see [`GspFbAllocator::insert_free_extent`]); with the per-region caps on special extents
 /// that is at most `MAX_GSP_FB_ALLOCS + MAX_CLIENT_GPUS + 2 * (64 + 34) * MAX_CLIENT_GPUS`
-/// (9768) nodes for all regions together, plus the one an insert adds.
-const GSP_FB_MAX_FREE_EXTENTS: usize = 16384;
+/// (17960) nodes for all regions together, plus the one an insert adds.
+const GSP_FB_MAX_FREE_EXTENTS: usize = 32768;
 /// Live SCRUB extents a region may hold: [`GspFbAllocator::claim_for_scrub`] stops at this cap.
 pub const FB_MAX_SCRUB_EXTENTS: u32 = 64;
 /// QUARANTINE extents per region and session the node bound allows for: two per lane round
@@ -5212,7 +5212,7 @@ impl GspFbRegion {
 /// Spans 100% of the GSP-reported usable FB region `[usable_base, usable_limit]`
 /// (keeping only the 2 MiB offset-0 guard so base 0 is never handed out), preserves
 /// bottom-up contiguous 512 MiB / 2 MiB / 64 KiB aligned placement, tracks up to
-/// `MAX_GSP_FB_ALLOCS` (8192) concurrent live allocations with O(1) hash lookup and
+/// `MAX_GSP_FB_ALLOCS` (16384) concurrent live allocations with O(1) hash lookup and
 /// backward-shift deletion, and coalesces adjacent freed extents immediately.
 ///
 /// Scrub tracking (stock scrubs every free with the copy engine, `pmaFreePages` ->
