@@ -654,6 +654,28 @@ def parse_indexed(values: Sequence[str], option: str) -> Dict[int, str]:
     return result
 
 
+RUST_GPU_NODE_RE = re.compile(r"nvidia-rs-rmapi-gpu(\d+)$")
+
+
+def minor_name_warnings(gpu_nodes: Dict[int, str]) -> List[str]:
+    """Warn when a Rust per-GPU node is presented under another number than its own minor.
+
+    libcuda opens /dev/nvidia<minor> for every GPU that RM reports as probed. With every bound
+    GPU passed, any one-to-one naming still opens a node of each GPU; with a subset (4 of 8
+    bound GPUs presented as 0..3 while their minors are 4..7), libcuda looks for /dev/nvidia4..7,
+    finds nothing and reports no CUDA device."""
+    warnings = []
+    for index, path in sorted(gpu_nodes.items()):
+        match = RUST_GPU_NODE_RE.search(path)
+        if match and int(match.group(1)) != index:
+            warnings.append(
+                "--gpu-node %d=%s presents minor %s as /dev/nvidia%d; libcuda opens "
+                "/dev/nvidia<minor> for each GPU that RM reports, so a subset of the bound GPUs "
+                "must keep its minors (use %s=%s)"
+                % (index, path, match.group(1), index, match.group(1), path))
+    return warnings
+
+
 def parse_user(value: Optional[str]) -> Optional[Tuple[int, int]]:
     if value is None:
         return None
@@ -700,7 +722,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ctl-node", default=DEFAULT_CTL_NODE,
                         help="Rust control node (default %(default)s)")
     parser.add_argument("--gpu-node", action="append", default=[], metavar="N=PATH",
-                        help="Rust per-GPU node presented as /dev/nvidia<N>; repeatable")
+                        help="Rust per-GPU node presented as /dev/nvidia<N>; repeatable. "
+                             "N should be the minor of the node (nvidia-rs-rmapi-gpu<N>), which "
+                             "a subset of the bound GPUs requires")
     parser.add_argument("--uvm-node", default=DEFAULT_UVM_NODE,
                         help="Rust UVM node; optional, skipped when absent (default %(default)s)")
     parser.add_argument("--bdf", action="append", default=[], metavar="N=BDF",
@@ -734,6 +758,8 @@ def main(argv: Sequence[str]) -> int:
             raise LauncherError("real mode needs root (mount namespace and mounts); use "
                                 "--dry-run to see the plan")
         config = make_config(args)
+        for warning in minor_name_warnings(config.gpu_nodes):
+            sys.stderr.write("rmapi_namespace_launcher: warning: %s\n" % warning)
         if not args.dry_run:
             run_real(config)
             return 1  # not reached: the plan ends in exec
@@ -754,6 +780,8 @@ def main(argv: Sequence[str]) -> int:
 # ---------------------------------------------------------------------------
 
 def self_check() -> None:
+    assert minor_name_warnings({4: "/dev/nvidia-rs-rmapi-gpu4", 5: "/dev/x"}) == []
+    assert len(minor_name_warnings({0: "/dev/nvidia-rs-rmapi-gpu6", 6: "/dev/nvidia-rs-rmapi-gpu6"})) == 1
     work = "/tmp/rmapi-ns-selfcheck"
     rust = NodeInfo(True, True, 10, 120, 0o600, 0, 0)
     generic = {"/dev/" + name: NodeInfo(True, True, 1, 3, 0o666, 0, 0) for name in GENERIC_NODES}
