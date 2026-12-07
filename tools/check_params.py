@@ -151,6 +151,7 @@ EXPECT = [
     ("rc_notifier_cpu_write", "uint", "2 (0x2)", "0444", "CPU RC notifier write mode (0/1/2, 2 = auto)"),
     ("cpu_rm_fast_ctrl", "bool", "Y", "0444", "existing"),
     ("compute_policy_local", "bool", "N", "0444", "opt-in CPU-RM per-GPU compute policy"),
+    ("event_mirror_hint", "bool", "N", "0444", "opt-in remembered object-route slots for the event mirror rebuild"),
     ("gsp_replayable_faults", "bool", "N", "0444", "GSP replayable fault controls"),
     ("gsp_replay_report_fatal", "bool", "N", "0444", "GSP replayable fault controls"),
     ("gsp_replay_cancel_form", "uint", "0 (0x0)", "0444", "GSP replayable fault controls"),
@@ -224,7 +225,7 @@ ABSENT = [
     ("gsp_seq_legacy_poll", "seqpoll diagnostics not merged"),
 ]
 
-EXPECTED_TOTAL_PARAMS = 78
+EXPECTED_TOTAL_PARAMS = 79
 
 
 def main():

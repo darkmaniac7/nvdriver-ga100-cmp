@@ -288,6 +288,80 @@ static mut STAGED_EVENT_MIRROR: [ActiveEventEntry; MAX_ACTIVE_EVENTS] =
 static EVENT_MIRROR_OVERFLOWS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+/// What a mirror rebuild learned about the source of the event at one mirror position
+/// (`event_mirror_hint=1`): its slot in the GSP-RM object routes, or that it had no route.
+/// All zero: nothing known.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct EventSourceHint {
+    h_client: u32,
+    h_source: u32,
+    /// Slot of the source in the object routes plus one; `0`: it had no route.
+    slot_plus_one: u32,
+    /// `1`: this hint describes `(h_client, h_source)`.
+    known: u32,
+    /// `GspRouteTable::object_adds` when the source had no route.
+    adds: u64,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl EventSourceHint {
+    const EMPTY: Self = Self {
+        h_client: 0,
+        h_source: 0,
+        slot_plus_one: 0,
+        known: 0,
+        adds: 0,
+    };
+}
+
+/// One hint per mirror position, guarded by `nv_rs_rmapi_lock` as the staging buffer is. A
+/// hint is only ever a place to look first: `event_source_route` checks it against the
+/// routes before it answers, so a stale one costs a table scan and nothing else.
+#[cfg(not(nv_rs_edu_guest))]
+static mut EVENT_SOURCE_HINTS: [EventSourceHint; MAX_ACTIVE_EVENTS] =
+    [EventSourceHint::EMPTY; MAX_ACTIVE_EVENTS];
+/// Host tests: object-route table scans `event_source_route` made with hints on.
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+static EVENT_HINT_SCANS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `GSP_ROUTES.lookup_object(client, source)` for the event at mirror position `position`.
+/// With `event_mirror_hint=1` the slot the last rebuild found is tried first, and "no route"
+/// is kept while no entry has been added to the table, so a rebuild that changes nothing costs
+/// one slot read per event instead of one table scan per event. The answer is the one
+/// `lookup_object` gives in every case: a live key is in the table once, and only
+/// `track_object` adds entries.
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn event_source_route(position: usize, client: u32, source: u32) -> Option<(u32, u32)> {
+    let routes = &*ptr::addr_of!(GSP_ROUTES);
+    if !nv_rs_event_mirror_hint_enabled() || position >= MAX_ACTIVE_EVENTS {
+        return routes.lookup_object(client, source);
+    }
+    let hint = &mut (*ptr::addr_of_mut!(EVENT_SOURCE_HINTS))[position];
+    let adds = routes.object_adds();
+    if hint.known == 1 && hint.h_client == client && hint.h_source == source {
+        if hint.slot_plus_one == 0 {
+            if hint.adds == adds {
+                return None;
+            }
+        } else if let Some(found) =
+            routes.object_at((hint.slot_plus_one - 1) as usize, client, source)
+        {
+            return Some(found);
+        }
+    }
+    #[cfg(test)]
+    EVENT_HINT_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let found = routes.lookup_object_slot(client, source);
+    hint.h_client = client;
+    hint.h_source = source;
+    hint.slot_plus_one = found.map_or(0, |(slot, _, _)| slot as u32 + 1);
+    hint.known = 1;
+    hint.adds = adds;
+    found.map(|(_, gpu_id, class)| (gpu_id, class))
+}
+
 #[derive(Clone, Copy)]
 struct EventWakeup {
     owner_file: u64,
@@ -470,8 +544,7 @@ unsafe fn sync_active_event_mirror(node: &Node) {
         // GPU and kind of the source object: its GSP-RM route (GPU, class) when it has one,
         // else the local class registry.
         #[cfg(not(nv_rs_edu_guest))]
-        let routed = (*ptr::addr_of!(GSP_ROUTES))
-            .lookup_object(ev.client, ev.source)
+        let routed = event_source_route(count, ev.client, ev.source)
             .map(|(g, class)| (g, class == nv_rs_core::rmapi::gsp_route::CLASS_SUBDEVICE));
         #[cfg(nv_rs_edu_guest)]
         let routed: Option<(u32, bool)> = None;
@@ -1372,6 +1445,8 @@ extern "C" {
     fn nv_rs_cpu_rm_fast_ctrl_enabled() -> bool;
     /// `compute_policy_local` (rmapi_node.c, 0444, default off).
     fn nv_rs_compute_policy_local_enabled() -> bool;
+    /// `event_mirror_hint` (rmapi_node.c, 0444, default off).
+    fn nv_rs_event_mirror_hint_enabled() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
     fn nv_rs_clock_store_free(buffer: *mut core::ffi::c_void) -> i32;
 }
@@ -18595,6 +18670,221 @@ mod tests {
             .expect("event in the mirror")
     }
 
+    /// Node of `the_hinted_mirror_rebuild_is_the_scan_rebuild`.
+    static mut HINT_TEST_NODE: Node = Node::new();
+
+    /// The live mirror, field by field.
+    type MirrorRow = (u64, u32, u32, u32, u32, u32, bool, bool, bool);
+    unsafe fn mirror_rows() -> std::vec::Vec<MirrorRow> {
+        let mirror = &*ptr::addr_of!(ACTIVE_EVENT_MIRROR);
+        mirror.entries[..mirror.len]
+            .iter()
+            .map(|e| {
+                (
+                    e.owner_file,
+                    e.gpu_id,
+                    e.h_client,
+                    e.h_event,
+                    e.notify_index,
+                    e.h_source,
+                    e.nonstall,
+                    e.dataless,
+                    e.subdevice,
+                )
+            })
+            .collect()
+    }
+
+    /// Rebuilds the mirror with `event_mirror_hint=1` (on the hints of the rebuild before),
+    /// then with the per-event table scan, and returns the rows after checking that both
+    /// rebuilds wrote the same ones. Second value: table scans the hinted rebuild made.
+    unsafe fn rebuild_both_ways(node: &Node) -> (std::vec::Vec<MirrorRow>, u32) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let hint = &super::two_session_gr_tests::MOCK_EVENT_MIRROR_HINT;
+        EVENT_HINT_SCANS.store(0, Relaxed);
+        hint.store(true, Relaxed);
+        sync_active_event_mirror(node);
+        let hinted = mirror_rows();
+        let scans = EVENT_HINT_SCANS.load(Relaxed);
+        hint.store(false, Relaxed);
+        sync_active_event_mirror(node);
+        assert_eq!(EVENT_HINT_SCANS.load(Relaxed), scans, "the default path keeps no hints");
+        assert_eq!(hinted, mirror_rows());
+        (hinted, scans)
+    }
+
+    /// `event_mirror_hint=1` writes the mirror the default rebuild writes, through every change
+    /// that moves what a hint points at: a source that loses its route, its old slot taken by
+    /// another object, the source tracked again on another GPU, a route rewritten in place, an
+    /// event freed (every later mirror position shifts), an event added, a GPU purged. A
+    /// rebuild after which nothing changed scans the object routes for no event.
+    #[test]
+    fn the_hinted_mirror_rebuild_is_the_scan_rebuild() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let _serial = crate::test_lock::lock();
+        reset_recorders();
+        unsafe {
+            let node = &mut *ptr::addr_of_mut!(HINT_TEST_NODE);
+            event_fixture(node);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+            let row = |rows: &[MirrorRow], client: u32, event: u32| {
+                *rows.iter().find(|r| r.2 == client && r.3 == event).expect("event in the mirror")
+            };
+            // Forget what earlier tests left in the hints of these positions.
+            for hint in (*ptr::addr_of_mut!(EVENT_SOURCE_HINTS)).iter_mut() {
+                *hint = EventSourceHint::EMPTY;
+            }
+
+            // Cold: one scan per event. Warm: none, the two events of process D included
+            // (their Subdevices have no route, and no object was tracked since).
+            let (cold, cold_scans) = rebuild_both_ways(node);
+            assert_eq!(cold.len(), 12);
+            assert_eq!(cold_scans, 12);
+            let (warm, warm_scans) = rebuild_both_ways(node);
+            assert_eq!(warm, cold);
+            assert_eq!(warm_scans, 0);
+            assert_eq!(row(&warm, CLIENT_B, EV_B_RC).1, EV_GPU);
+            assert!(row(&warm, CLIENT_B, EV_B_RC).8);
+            assert_eq!(row(&warm, CLIENT_D, EV_D_RC).1, EV_GPU);
+
+            // Objects of another client are tracked: only the sources without a route are
+            // looked up again (2 events), and the answers stand.
+            const CLIENT_X: u32 = 0xc1d0_00e5;
+            for i in 0..40u32 {
+                assert!(routes.track_object(CLIENT_X, 0x5c00_7000 + i, EV_OTHER_GPU, 0x40));
+            }
+            let (rows, scans) = rebuild_both_ways(node);
+            assert_eq!(rows, cold);
+            assert_eq!(scans, 2);
+
+            // Process B's Subdevice loses its route: its three events fall back to the local
+            // class registry, which does not know it.
+            routes.remove_object(CLIENT_B, SUBDEV_B);
+            let (rows, scans) = rebuild_both_ways(node);
+            assert_eq!(scans, 3);
+            for event in [EV_B_NONSTALL, EV_B_RC, EV_B_IDX3] {
+                let r = row(&rows, CLIENT_B, event);
+                assert_eq!((r.1, r.8), (0, false));
+            }
+            // Its old slot goes to another object: nothing changes for B.
+            assert!(routes.track_object(CLIENT_X, 0x5c00_7fff, EV_GPU, 0x2080));
+            let (again, _) = rebuild_both_ways(node);
+            assert_eq!(again, rows);
+            // Tracked again, on the other GPU: the kept "no route" answers must not survive.
+            assert!(routes.track_object(CLIENT_B, SUBDEV_B, EV_OTHER_GPU, 0x2080));
+            let (rows, _) = rebuild_both_ways(node);
+            for event in [EV_B_NONSTALL, EV_B_RC, EV_B_IDX3] {
+                let r = row(&rows, CLIENT_B, event);
+                assert_eq!((r.1, r.8), (EV_OTHER_GPU, true));
+            }
+            // A route rewritten in place keeps its slot; the mirror shows the new GPU.
+            assert!(routes.track_object(CLIENT_C, SUBDEV_C, EV_GPU, 0x2080));
+            let (rows, _) = rebuild_both_ways(node);
+            assert_eq!(row(&rows, CLIENT_C, EV_C_RC).1, EV_GPU);
+            assert_eq!(row(&rows, CLIENT_A, EV_A + 1).1, EV_GPU);
+
+            // An event of process A is freed: every later event moves up one mirror position.
+            node.classes.events.destruct(CLIENT_A, EV_A + 2);
+            let (rows, _) = rebuild_both_ways(node);
+            assert_eq!(rows.len(), 11);
+            assert!(rows.iter().all(|r| !(r.2 == CLIENT_A && r.3 == EV_A + 2)));
+            assert_eq!(row(&rows, CLIENT_D, EV_D_NO_GPU_RC).1, 0);
+            let (settled, scans) = rebuild_both_ways(node);
+            assert_eq!(settled, rows);
+            assert_eq!(scans, 0);
+            // An event is added.
+            gsp_event(node, CLIENT_A, EV_A + 9, COMPUTE_A, 9 | LIBCUDA_EVENT_FLAGS, 10);
+            let (rows, _) = rebuild_both_ways(node);
+            assert_eq!(rows.len(), 12);
+            assert_eq!(row(&rows, CLIENT_A, EV_A + 9).1, EV_GPU);
+
+            // EV_GPU goes away with all its routes: process A's compute-object events have no
+            // GPU any more, process D's Subdevice keeps the GPU of the local class registry.
+            routes.purge_gpu(EV_GPU);
+            let (rows, _) = rebuild_both_ways(node);
+            assert_eq!(row(&rows, CLIENT_A, EV_A + 1).1, 0);
+            assert_eq!(row(&rows, CLIENT_C, EV_C_RC).1, 0);
+            assert_eq!(row(&rows, CLIENT_B, EV_B_RC).1, EV_OTHER_GPU);
+            assert_eq!(row(&rows, CLIENT_D, EV_D_RC).1, EV_GPU);
+            let (settled, scans) = rebuild_both_ways(node);
+            assert_eq!(settled, rows);
+            assert_eq!(scans, 0);
+
+            routes.purge_client(CLIENT_X);
+            super::two_session_gr_tests::MOCK_EVENT_MIRROR_HINT.store(false, Relaxed);
+            event_fixture_teardown();
+        }
+    }
+
+    /// Node of `mirror_rebuild_cost`.
+    static mut COST_TEST_NODE: Node = Node::new();
+
+    /// Prints what one mirror rebuild costs with and without `event_mirror_hint` for 1, 4 and 8
+    /// processes, each with 1,200 tracked objects and 8 or 24 events on an object it allocated
+    /// first, as a CUDA context does. A measurement, not a check: build the harness with `-O`
+    /// and run it with `mirror_rebuild_cost --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn mirror_rebuild_cost() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let _serial = crate::test_lock::lock();
+        reset_recorders();
+        let hint = &super::two_session_gr_tests::MOCK_EVENT_MIRROR_HINT;
+        const OBJECTS_PER_PROCESS: u32 = 1200;
+        const SOURCE: u32 = 0x5c00_c6c0;
+        unsafe {
+            let node = &mut *ptr::addr_of_mut!(COST_TEST_NODE);
+            let routes = &mut *ptr::addr_of_mut!(GSP_ROUTES);
+            for events_per_process in [8u32, 24] {
+                let base = 0xc1d0_1000 + events_per_process * 0x100;
+                let mut processes = 0u32;
+                for target in [1u32, 4, 8] {
+                    while processes < target {
+                        let client = base + processes;
+                        let gpu = EV_GPU + processes;
+                        let fd = 20 + events_per_process * 16 + processes;
+                        assert!(routes.track_object(client, SOURCE, gpu, 0xc6c0));
+                        for i in 1..OBJECTS_PER_PROCESS {
+                            assert!(routes.track_object(client, 0x5c10_0000 + i, gpu, 0x40));
+                        }
+                        os_event(node, 0xf11e_1000 + u64::from(client), client, fd);
+                        for e in 0..events_per_process {
+                            let index = (e + 1) | LIBCUDA_EVENT_FLAGS;
+                            gsp_event(node, client, 0x5c00_e000 + e, SOURCE, index, fd);
+                        }
+                        processes += 1;
+                    }
+                    for on in [false, true] {
+                        hint.store(on, Relaxed);
+                        sync_active_event_mirror(node);
+                        let rounds = 2000u32;
+                        let start = std::time::Instant::now();
+                        for _ in 0..rounds {
+                            sync_active_event_mirror(node);
+                        }
+                        let ns = start.elapsed().as_nanos() / u128::from(rounds);
+                        println!(
+                            "MIRROR_REBUILD_COST processes={target} events={} objects={} hint={} ns_per_rebuild={ns}",
+                            target * events_per_process,
+                            target * OBJECTS_PER_PROCESS,
+                            u8::from(on),
+                        );
+                    }
+                }
+                for p in 0..processes {
+                    routes.purge_client(base + p);
+                    node.classes.events.purge_client(base + p);
+                    for e in 0..events_per_process {
+                        node.classes.events.destruct(base + p, 0x5c00_e000 + e);
+                    }
+                }
+                assert_eq!(node.classes.events.event_count(), 0);
+            }
+            hint.store(false, Relaxed);
+            clear_active_event_mirror();
+        }
+    }
+
     /// Node of `an_rc_wakes_only_the_rc_error_listeners_on_subdevices_of_its_gpu`.
     static mut RC_TEST_NODE: Node = Node::new();
     /// Node of `a_notify_list_post_reaches_only_subdevice_listeners_of_its_gpu`.
@@ -23147,6 +23437,13 @@ mod two_session_gr_tests {
     #[no_mangle]
     extern "C" fn nv_rs_compute_policy_local_enabled() -> bool {
         MOCK_COMPUTE_POLICY_LOCAL.load(Ordering::Relaxed)
+    }
+    /// What `nv_rs_event_mirror_hint_enabled` reports (off, the module default, unless a test
+    /// turns it on).
+    pub(super) static MOCK_EVENT_MIRROR_HINT: AtomicBool = AtomicBool::new(false);
+    #[no_mangle]
+    extern "C" fn nv_rs_event_mirror_hint_enabled() -> bool {
+        MOCK_EVENT_MIRROR_HINT.load(Ordering::Relaxed)
     }
     pub(super) static MOCK_VRAM_SCRUB: AtomicBool = AtomicBool::new(false);
     pub(super) static RC_ERROR_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);

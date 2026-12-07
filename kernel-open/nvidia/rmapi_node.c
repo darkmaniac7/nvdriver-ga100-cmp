@@ -2336,6 +2336,25 @@ bool nv_rs_compute_policy_local_enabled(void)
     return compute_policy_local;
 }
 
+/* The event wake mirror is rebuilt under nv_rs_rmapi_lock after every RM alloc, free and OS
+ * event call (rmapi_node.rs sync_active_event_mirror), and each rebuild looks up the source of
+ * every registered event in the object routes with one table scan per event: events times
+ * tracked objects, both of which grow with the number of processes. On: each mirror position
+ * remembers the slot its source was found in (or that it had no route) and the rebuild checks
+ * that slot first, so a rebuild after which nothing moved reads one slot per event. The mirror
+ * it writes is the same. Off: one table scan per event, as before. */
+static bool event_mirror_hint = false;
+module_param(event_mirror_hint, bool, 0444);
+MODULE_PARM_DESC(event_mirror_hint,
+                 "Rebuild the event wake mirror from remembered object-route slots instead "
+                 "of one route table scan per event (default: off)");
+
+bool nv_rs_event_mirror_hint_enabled(void);
+bool nv_rs_event_mirror_hint_enabled(void)
+{
+    return event_mirror_hint;
+}
+
 /* Zero used VRAM before it is handed out again, the same process included, and at GSP
  * session end (rmapi_node.rs fb_alloc_handout / fb_session_end_begin); stock scrubs every
  * free with the copy engine. Off only to attribute cost in A/B runs: freed VRAM then reaches

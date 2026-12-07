@@ -675,6 +675,10 @@ pub struct GspRouteTable {
     /// objects, memories, channels, TSGs, VA spaces, BAR1 maps. Written only where a mark grows
     /// and read only by [`Self::fill`]; [`Self::clear_all`] keeps them.
     peaks: [usize; GSP_ROUTE_FILL_TABLES],
+    /// Writes of a live entry by [`Self::track_object`] since load. Every other writer of
+    /// `objects` only clears slots, so "this handle has no route" stays true while this count
+    /// stands still ([`Self::object_adds`]). [`Self::clear_all`] keeps it.
+    object_adds: u64,
 }
 
 impl GspRouteTable {
@@ -697,6 +701,7 @@ impl GspRouteTable {
             bar1_maps: [GspBar1Mapping::EMPTY; MAX_GSP_BAR1_MAPS],
             bar1_maps_hwm: 0,
             peaks: [0; GSP_ROUTE_FILL_TABLES],
+            object_adds: 0,
         }
     }
 
@@ -963,6 +968,7 @@ impl GspRouteTable {
                     return false;
                 }
                 self.objects[i] = (client, object, gpu_id, class);
+                self.object_adds = self.object_adds.wrapping_add(1);
                 return true;
             }
             if entry.0 == 0 && free_slot.is_none() {
@@ -972,9 +978,11 @@ impl GspRouteTable {
         }
         if let Some(slot) = free_slot {
             self.objects[slot] = (client, object, gpu_id, class);
+            self.object_adds = self.object_adds.wrapping_add(1);
             true
         } else if self.objects_hwm < MAX_GSP_OBJECTS {
             self.objects[self.objects_hwm] = (client, object, gpu_id, class);
+            self.object_adds = self.object_adds.wrapping_add(1);
             self.objects_hwm += 1;
             raise_peak(&mut self.peaks[1], self.objects_hwm);
             true
@@ -1007,6 +1015,41 @@ impl GspRouteTable {
             let entry = self.objects[i];
             if entry.0 == client && entry.1 == object {
                 return Some((entry.2, entry.3));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// How often [`Self::track_object`] has written a live entry since load. A caller that
+    /// found no route for a handle may keep that answer until this moves: nothing else can
+    /// make a handle appear in the table.
+    pub fn object_adds(&self) -> u64 {
+        self.object_adds
+    }
+
+    /// `(gpu_id, class)` of the entry in slot `slot` when it is the live entry of
+    /// `(client, object)`. A live key is in the table once ([`Self::track_object`] is the only
+    /// writer of live entries and rewrites a key it finds in place), so this is what
+    /// [`Self::lookup_object`] answers whenever it is `Some`.
+    pub fn object_at(&self, slot: usize, client: u32, object: u32) -> Option<(u32, u32)> {
+        if client == 0 || object == 0 || slot >= self.objects_hwm {
+            return None;
+        }
+        let entry = self.objects[slot];
+        (entry.0 == client && entry.1 == object).then_some((entry.2, entry.3))
+    }
+
+    /// [`Self::lookup_object`] with the slot of the entry: `(slot, gpu_id, class)`.
+    pub fn lookup_object_slot(&self, client: u32, object: u32) -> Option<(usize, u32, u32)> {
+        if client == 0 || object == 0 {
+            return None;
+        }
+        let mut i = 0;
+        while i < self.objects_hwm {
+            let entry = self.objects[i];
+            if entry.0 == client && entry.1 == object {
+                return Some((i, entry.2, entry.3));
             }
             i += 1;
         }
@@ -8011,6 +8054,61 @@ mod tests {
     use crate::rmapi::server::Caller;
     use crate::rmapi::system::{Gpu, ESC_CARD_INFO};
     use nv_rs_abi::{CardInfo, PciInfo, Wire, DRIVER_VERSION};
+
+    /// `object_at` and `lookup_object_slot` answer as `lookup_object` does, and `object_adds`
+    /// moves on every live write and on nothing else.
+    #[test]
+    fn object_slot_lookups_agree_with_lookup_object() {
+        let mut rt = new_rt();
+        let (gpu, other) = (0x0200, 0x0300);
+        let client = 0xc1d0_0001;
+        assert_eq!(rt.object_adds(), 0);
+        assert_eq!(rt.lookup_object_slot(client, 0x10), None);
+        assert_eq!(rt.object_at(0, client, 0x10), None);
+        for i in 0..6u32 {
+            assert!(rt.track_object(client, 0x10 + i, gpu, CLASS_DEVICE));
+        }
+        assert_eq!(rt.object_adds(), 6);
+        for i in 0..6u32 {
+            let (slot, g, class) = rt.lookup_object_slot(client, 0x10 + i).unwrap();
+            assert_eq!(slot, i as usize);
+            assert_eq!(Some((g, class)), rt.lookup_object(client, 0x10 + i));
+            assert_eq!(rt.object_at(slot, client, 0x10 + i), Some((gpu, CLASS_DEVICE)));
+            // Another key, a zero key and a slot past the mark never match.
+            assert_eq!(rt.object_at(slot, client, 0x99), None);
+            assert_eq!(rt.object_at(slot, 0, 0x10 + i), None);
+            assert_eq!(rt.object_at(slot, client, 0), None);
+        }
+        assert_eq!(rt.object_at(6, client, 0x15), None);
+        assert_eq!(rt.object_at(usize::MAX, client, 0x15), None);
+
+        // A removal clears the slot and does not count as an add.
+        rt.remove_object(client, 0x12);
+        assert_eq!(rt.object_adds(), 6);
+        assert_eq!(rt.object_at(2, client, 0x12), None);
+        assert_eq!(rt.lookup_object_slot(client, 0x12), None);
+        // The freed slot goes to the next new key; the old key no longer matches there.
+        assert!(rt.track_object(client, 0x77, other, CLASS_SUBDEVICE));
+        assert_eq!(rt.object_adds(), 7);
+        assert_eq!(rt.lookup_object_slot(client, 0x77), Some((2, other, CLASS_SUBDEVICE)));
+        assert_eq!(rt.object_at(2, client, 0x12), None);
+        // A key tracked again in place keeps its slot and answers with the new GPU.
+        assert!(rt.track_object(client, 0x13, other, CLASS_DEVICE));
+        assert_eq!(rt.object_adds(), 8);
+        assert_eq!(rt.object_at(3, client, 0x13), Some((other, CLASS_DEVICE)));
+        assert_eq!(rt.lookup_object_slot(client, 0x13), Some((3, other, CLASS_DEVICE)));
+        // A refused track (class mismatch) writes nothing.
+        assert!(!rt.track_object(client, 0x13, other, CLASS_SUBDEVICE));
+        assert_eq!(rt.object_adds(), 8);
+        // Purges and clear_all only clear.
+        rt.purge_gpu(other);
+        assert_eq!(rt.object_at(2, client, 0x77), None);
+        assert_eq!(rt.object_at(3, client, 0x13), None);
+        rt.clear_all();
+        assert_eq!(rt.object_adds(), 8);
+        assert_eq!(rt.lookup_object_slot(client, 0x10), None);
+        assert_eq!(rt.object_at(0, client, 0x10), None);
+    }
 
     #[test]
     fn route_table_tracks_clients_objects_and_purges() {
