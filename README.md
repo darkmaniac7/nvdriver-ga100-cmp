@@ -50,21 +50,6 @@ Measured on one quad of an 8-card A100 80GB PCIe host (dual EPYC 7302) at **PCIe
 
 During steady decode neither driver is entered at all (no RM ioctl from the server processes in a 10 s census at 8 concurrent requests, and the same interrupt count per card on both drivers), so serving speed is set by the GPUs and the engine. No row differs beyond the spread between sessions of one driver.
 
-### 4x 80 GiB CMP 170HX (GA100) Single-Session PCIe Gen4 x16 Benchmark (2026-12-03)
-
-An earlier run on CMP 170HX cards, kept for the record: one session per driver, stock first and `nvidia_rs` about 70 minutes later, 2 to 3 repetitions per row, against the stock driver's mailbox P2P path. Its B=4/B=8 deltas did not reproduce in the interleaved A100 run above. Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
-
-| Workload (`4x 80 GiB GA100`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
-|---|---:|---:|---:|
-| **Greedy Output Parity (8/8 prompts: B=1, 4.6K, 18.4K)** | baseline | **8/8 exact SHA-256 match** | identical |
-| **B=1 Greedy Decode** | `248.64 tok/s` | **`248.89 tok/s`** | **+0.10% (parity)** |
-| **B=1 Greedy TTFT** | `70.57 ms` | **`66.49 ms`** | **-5.78% (faster)** |
-| **4.6K Prefill (`4,587` tok)** | `6,413.9 tok/s` (`716.8 ms`) | **`6,667.4 tok/s`** (`689.2 ms`) | **+3.95%** |
-| **18.4K Prefill (`18,370` tok)** | `6,926.5 tok/s` (`2,652.2 ms`) | **`7,125.1 tok/s`** (`2,578.2 ms`) | **+2.87%** |
-| **4.6K / 18.4K Post-Prefill Decode** | `322.8 / 275.3 tok/s` | **`320.6 / 274.3 tok/s`** | -0.68% / -0.36% |
-| **B=4 Concurrent (`4 x 1,088 -> 256`)** | `479.8` E2E / `700.3` sum dec | **`450.2` E2E / `664.5` sum dec** | -6.16% / -5.11% |
-| **B=8 Concurrent (`8 x 1,088 -> 256`)** | `595.5` E2E / `900.9` sum dec | **`571.8` E2E / `847.1` sum dec** | -3.97% / -5.97% |
-
 ### Single-GPU & Multi-GPU Microbenchmarks (`A100 80GB PCIe`, PCIe Gen4 x16, `615.71.09`, vs Stock Driver)
 
 Three sessions per driver on the same host and in the same sessions as the table above (medians, then the mean of the three sessions):
@@ -80,7 +65,6 @@ Three sessions per driver on the same host and in the same sessions as the table
 - **Single-GPU PyTorch workloads (one session against two):** eager decode B=1 / B=8 `+0.6%` / `-0.2%`, CUDA Graph decode `-0.6%` / `-0.2%`, 2K prefill `-1.0%`, SDXL-style denoise `-0.9%`, video DiT `-1.0%`.
 - **CE VRAM scrubber:** the 7 to 8 lane, 256 MiB per lane burst self-test reads `235-271 GB/s` aggregate (`39 GB/s` for one lane); a full 79.4 GiB session-start sweep takes `1.09-1.86 s` (`46-78 GB/s`, median `48 GB/s`) while the other cards of the host are still booting (48 card loads).
 
-Earlier figures for PCIe Gen2 x16 CMP 170HX cards (`+14.8%` NCCL P2P AllReduce, `-9.8%` / `-15.1%` FlashInfer PCIe IPC latency, both against the stock driver's mailbox P2P path) are withdrawn: no raw logs of those runs exist, and at Gen4 against a stock driver with the same static BAR1 P2P both collectives are at parity.
 
 - **>64 GiB Late-IPC Placement & 16-Context Stress:** Verified filling 74 GiB (>64 GiB BAR1) before allocating a 4 MiB FlashInfer PCIe IPC workspace (lands below 64 GiB with zero warnings and bit-exact reductions) and 16 simultaneous CUDA + Managed contexts (`UVM_SET_RANGE_GROUP`) across 4 GPUs with zero leaks, warnings, or Xids.
 
