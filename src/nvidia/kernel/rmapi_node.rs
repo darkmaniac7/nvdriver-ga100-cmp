@@ -333,11 +333,32 @@ static EVENT_HINT_SCANS: core::sync::atomic::AtomicU32 = core::sync::atomic::Ato
 /// `track_object` adds entries.
 /// Caller MUST hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn event_source_route(position: usize, client: u32, source: u32) -> Option<(u32, u32)> {
+unsafe fn event_source_route(
+    hinted: bool,
+    position: usize,
+    client: u32,
+    source: u32,
+) -> Option<(u32, u32)> {
     let routes = &*ptr::addr_of!(GSP_ROUTES);
-    if !nv_rs_event_mirror_hint_enabled() || position >= MAX_ACTIVE_EVENTS {
+    if !hinted || position >= MAX_ACTIVE_EVENTS {
         return routes.lookup_object(client, source);
     }
+    let answer = event_source_route_hinted(routes, position, client, source);
+    // Host tests: every hinted answer is checked against the table scan it replaces (not in
+    // the harness built with -O, which times the rebuild: `mirror_rebuild_cost`).
+    #[cfg(all(test, debug_assertions))]
+    assert_eq!(answer, routes.lookup_object(client, source), "hinted lookup of {client:#x}/{source:#x}");
+    answer
+}
+
+/// The hinted lookup of [`event_source_route`]; `position < MAX_ACTIVE_EVENTS`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn event_source_route_hinted(
+    routes: &nv_rs_core::rmapi::gsp_route::GspRouteTable,
+    position: usize,
+    client: u32,
+    source: u32,
+) -> Option<(u32, u32)> {
     let hint = &mut (*ptr::addr_of_mut!(EVENT_SOURCE_HINTS))[position];
     let adds = routes.object_adds();
     if hint.known == 1 && hint.h_client == client && hint.h_source == source {
@@ -346,7 +367,7 @@ unsafe fn event_source_route(position: usize, client: u32, source: u32) -> Optio
                 return None;
             }
         } else if let Some(found) =
-            routes.object_at((hint.slot_plus_one - 1) as usize, client, source)
+            routes.object_at(hint.slot_plus_one.wrapping_sub(1) as usize, client, source)
         {
             return Some(found);
         }
@@ -356,7 +377,7 @@ unsafe fn event_source_route(position: usize, client: u32, source: u32) -> Optio
     let found = routes.lookup_object_slot(client, source);
     hint.h_client = client;
     hint.h_source = source;
-    hint.slot_plus_one = found.map_or(0, |(slot, _, _)| slot as u32 + 1);
+    hint.slot_plus_one = found.map_or(0, |(slot, _, _)| (slot as u32).wrapping_add(1));
     hint.known = 1;
     hint.adds = adds;
     found.map(|(_, gpu_id, class)| (gpu_id, class))
@@ -533,6 +554,8 @@ unsafe fn sync_active_event_mirror(node: &Node) {
     let staged = &mut *ptr::addr_of_mut!(STAGED_EVENT_MIRROR);
     let mut count = 0usize;
     let mut skipped = 0u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    let hinted = nv_rs_event_mirror_hint_enabled();
     for ev in node.classes.events.events.iter().flatten() {
         if ev.file == 0 {
             continue;
@@ -544,7 +567,7 @@ unsafe fn sync_active_event_mirror(node: &Node) {
         // GPU and kind of the source object: its GSP-RM route (GPU, class) when it has one,
         // else the local class registry.
         #[cfg(not(nv_rs_edu_guest))]
-        let routed = event_source_route(count, ev.client, ev.source)
+        let routed = event_source_route(hinted, count, ev.client, ev.source)
             .map(|(g, class)| (g, class == nv_rs_core::rmapi::gsp_route::CLASS_SUBDEVICE));
         #[cfg(nv_rs_edu_guest)]
         let routed: Option<(u32, bool)> = None;
@@ -18806,6 +18829,37 @@ mod tests {
             assert_eq!(row(&rows, CLIENT_C, EV_C_RC).1, 0);
             assert_eq!(row(&rows, CLIENT_B, EV_B_RC).1, EV_OTHER_GPU);
             assert_eq!(row(&rows, CLIENT_D, EV_D_RC).1, EV_GPU);
+            let (settled, scans) = rebuild_both_ways(node);
+            assert_eq!(settled, rows);
+            assert_eq!(scans, 0);
+
+            // A client purge takes process B's route; the 40 objects of CLIENT_X go with theirs.
+            routes.purge_client(CLIENT_B);
+            routes.purge_client(CLIENT_X);
+            let (rows, _) = rebuild_both_ways(node);
+            assert_eq!(row(&rows, CLIENT_B, EV_B_RC).1, 0);
+            // Everything is cleared and tracked again in another order: every slot hint now
+            // names a slot that holds another key or none, and the kept "no route" answers of
+            // process A and C must not outlive the new entries.
+            routes.clear_all();
+            let (rows, _) = rebuild_both_ways(node);
+            assert!(rows.iter().all(|r| r.1 == 0 || (r.2 == CLIENT_D && r.3 == EV_D_RC)));
+            assert!(routes.track_object(CLIENT_C, SUBDEV_C, EV_OTHER_GPU, 0x2080));
+            assert!(routes.track_object(CLIENT_B, SUBDEV_B, EV_GPU, 0x2080));
+            assert!(routes.track_object(CLIENT_A, COMPUTE_A, EV_GPU, 0xc6c0));
+            let (rows, scans) = rebuild_both_ways(node);
+            assert!(scans >= 10);
+            assert_eq!((row(&rows, CLIENT_A, EV_A + 1).1, row(&rows, CLIENT_A, EV_A + 1).8), (EV_GPU, false));
+            assert_eq!((row(&rows, CLIENT_B, EV_B_RC).1, row(&rows, CLIENT_B, EV_B_RC).8), (EV_GPU, true));
+            assert_eq!(row(&rows, CLIENT_C, EV_C_RC).1, EV_OTHER_GPU);
+            // A route that moves to another slot between two rebuilds: the slot hint misses and
+            // the scan finds the key where it is now.
+            routes.remove_object(CLIENT_B, SUBDEV_B);
+            assert!(routes.track_object(CLIENT_X, 0x5c00_7ffe, EV_GPU, 0x40));
+            assert!(routes.track_object(CLIENT_B, SUBDEV_B, EV_OTHER_GPU, 0x2080));
+            let (rows, scans) = rebuild_both_ways(node);
+            assert!(scans >= 3);
+            assert_eq!(row(&rows, CLIENT_B, EV_B_RC).1, EV_OTHER_GPU);
             let (settled, scans) = rebuild_both_ways(node);
             assert_eq!(settled, rows);
             assert_eq!(scans, 0);

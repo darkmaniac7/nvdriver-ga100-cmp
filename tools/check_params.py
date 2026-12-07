@@ -6,7 +6,7 @@ Usage:
   python3 tools/check_params.py <params.txt from ko_params.py>
 
 Accepts either a compiled .ko ELF64 module directly or a pre-extracted ko_params.py text dump.
-Verifies all 75 compiled parameters (type, default value, and sysfs permission), rejects any
+Verifies all 79 compiled parameters (type, default value, and sysfs permission), rejects any
 unpinned parameter, verifies absent parameters stay absent, and prints
 PARAMS_VERDICT=PASS|FAIL params=<N>.
 """
