@@ -9,7 +9,7 @@
 
 ## Why `nvdriver`?
 
-- **Ampere GA100 / CMP 170HX Physical Silicon Support (`GSP-RM 580` & `615`, PCIe Gen4 x16):** Live multi-GPU bring-up on 1x, 2x, and 4x 80 GiB CMP 170HX cards with an 8-lane hardware Copy Engine VRAM scrubber (`~216 GB/s`), >64 GiB two-tier BAR1 placement, bare-metal AMD EPYC static BAR1 PCIe P2P (`+14.8%` NCCL P2P AllReduce, `-15.1%` FlashInfer PCIe IPC latency), POSIX FD VMM IPC, VRAM-resident UVM page tables, opt-in HBM2e clock/DDLL tuning, and PCIe Gen4 x16 TP4 LLM serving (`+3.95%` 4.6K prefill, `+2.87%` 18.4K prefill, `-5.78%` B=1 TTFT, `8/8` exact greedy SHA-256 parity vs stock `615.71.09`).
+- **Ampere GA100 / CMP 170HX Physical Silicon Support (`GSP-RM 580` & `615`, PCIe Gen4 x16):** Live multi-GPU bring-up on 4x 80 GiB CMP 170HX and 8x A100 80GB PCIe cards with a 7 to 8 lane hardware Copy Engine VRAM scrubber (`235-271 GB/s` in its 256 MiB per lane burst self-test, a full 79.4 GiB sweep in `1.1-1.9 s`), >64 GiB two-tier BAR1 placement, bare-metal AMD EPYC static BAR1 PCIe P2P, POSIX FD VMM IPC, VRAM-resident UVM page tables, opt-in HBM2e clock/DDLL tuning, and PCIe Gen4 x16 TP4 LLM serving at parity with the stock `615.71.09` kernel modules on A100 (every serving row within `1.5%` over three interleaved sessions per driver, `8/8` exact greedy SHA-256 parity).
 - **Drop-In Compatibility:** Runs unmodified `libcuda.so`, `libnvidia-ml.so`, `nvidia-smi`, `libnvidia-encode.so`, `libnvcuvid.so`, PyTorch, cuDNN, NCCL, and `llama.cpp` — plus unmodified stock `nvidia-uvm.ko` and `nvidia-modeset.ko` / `nvidia-drm.ko` via exact `CONFIG_MODVERSIONS` bridges.
 - **Unlocks Artificial Software Restrictions:** Removes NVIDIA's closed-driver product-tier and chipset gates — enabling **PCIe & Dynamic BAR1 P2P** (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1`, including optional PCIe P2P Atomics), **Resizable BAR1** by default, **Native Linux `dma-buf` + `P2PDMA` / GPUDirect RDMA**, unrestricted **NVENC** sessions/telemetry, **CMP Mining Card Full Compute Unlock** (`CMP 100-210`, `170HX`, `90HX`, `70HX`, `50HX`, `40HX`, `30HX`), **Ada Lovelace SM Speed-Select Tensor Unlock** (`unlock_ada_tensor=1`), **Unprivileged Hardware Profiling** (`unpriv_profiling=1` default for non-root `ncu`/`nsys`/CUPTI), **Zero-Reboot Dynamic ECC Toggle** (`disable_ecc=1`), and **vGPU / SR-IOV** without CPUID or GRID licensing timers.
 - **+26.2% Tesla V100 Memory Bandwidth Out of the Box (`1,041.7 GB/s` / `8.33 TB/s` on 8× V100):** Safely raises GV100 HBM2 clocks from the stock `877.5 MHz` cap to **`1107.0 MHz`** (`v100_hbm_ndiv=82`, V100S factory spec) with dynamic P0 boost (`1290 MHz` all-bin stable GPC / `1380 MHz` XBAR + 1 Hz thermal guard, `1425 MHz` configurable), live runtime-writable sysfs clocks (no module reload), per-partition lock verification, automatic rollback on error, and clean restore on unload — thanks to **[arikamidotnet](https://github.com/arikamidotnet)** and **[FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)**.
@@ -31,9 +31,28 @@ This branch adds end-to-end physical silicon support for **Ampere GA100** GPUs (
 - **PCIe Gen3 / Gen4 Link Transitions (`NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`):** Forwards `RMPcieLinkSpeed` and `RmForceEnableGen2` to GSP-RM alongside bare-metal `NVGMC_SI` hypervisor (`OS_HYPERVISOR_UNKNOWN`) and host-bridge/chipset identification so unlocked CMP 170HX cards transition cleanly to PCIe Gen3 and Gen4 x16.
 - **Opt-In HBM2e Clock & DDLL Controls (`ga100_hbm_ndiv`, `ga100_hbm_ddll`):** Guarded GA100 HBM2e PLL divider and DDLL helpers with per-GPU validation and rollback.
 
-### 4x 80 GiB CMP 170HX (GA100) Paired PCIe Gen4 x16 Benchmark (`GLM-5.3-Flash` W4A16 + DFlash2, TP4)
+### 4x A100 80GB PCIe (GA100) Interleaved PCIe Gen4 x16 Benchmark (`GLM-5.3-Flash` W4A16 + DFlash2, TP4)
 
-Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
+Measured on one quad of an 8-card A100 80GB PCIe host (dual EPYC 7302) at **PCIe Gen4 x16 (`LnkSta=1104`)**, three sessions per driver, interleaved over 85 minutes in the order stock, stock, `nvidia_rs`, stock, `nvidia_rs`, `nvidia_rs` (a fresh driver load and server start per session). Both drivers ran the same vLLM image, container flags, model, clocks and 300 W power limit; the stock arm is the `615.71.09` open kernel modules with a static BAR1 P2P patch for these cards. `nvidia_rs` parameters: `gsp_abi=615 bringup=9 runtime_engines=1 ga100_bar1_p2p=1 gsp_vmm_ipc=1 uvm_pt_vidmem=1 force_p2p=0x11`. Concurrent rows are the mean of 24 repetitions per driver, pure-decode rows of 12 (`0` Xids, `0` driver warnings, `0` PCIe AER errors and a passing 12-pair P2P content check in every session):
+
+| Workload (`4x A100 80GB PCIe`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
+|---|---:|---:|---:|
+| **Greedy Output Parity (8 prompts: B=1, 4.6K, 18.4K)** | baseline | **8/8 exact SHA-256 match in every session** | identical |
+| **B=1 Greedy Decode** | `243.07 tok/s` | **`244.24 tok/s`** | +0.48% |
+| **B=1 Greedy TTFT (median)** | `71.05 ms` | **`70.56 ms`** | -0.69% |
+| **4.6K Prefill (`4,587` tok)** | `6,473.1 tok/s` | **`6,483.5 tok/s`** | +0.16% |
+| **18.4K Prefill (`18,370` tok)** | `7,012.4 tok/s` | **`6,997.4 tok/s`** | -0.21% |
+| **B=4 Concurrent (`4 x 1,088 -> 256`)** | `489.7` E2E / `726.6` sum dec | **`484.8` E2E / `716.3` sum dec** | -1.00% / -1.42% (within run spread) |
+| **B=8 Concurrent (`8 x 1,088 -> 256`)** | `600.4` E2E / `916.7` sum dec | **`597.4` E2E / `917.5` sum dec** | -0.49% / +0.08% |
+| **Pure Decode B=1 / 2 / 4 / 8 (`512` tok)** | `225.3 / 363.9 / 587.9 / 859.9 tok/s` | **`221.9 / 367.5 / 583.7 / 872.9 tok/s`** | -1.5% / +1.0% / -0.7% / +1.5% |
+| **Model Weight Load (`163.87 GiB`, 4 GPUs)** | `122.6-126.2 s` | **`122.0-126.1 s`** | parity |
+| **Engine Init After Load (KV cache, warmup, graph capture)** | `109.8 s` | **`105.5 s`** | -3.9% |
+
+During steady decode neither driver is entered at all (no RM ioctl from the server processes in a 10 s census at 8 concurrent requests, and the same interrupt count per card on both drivers), so serving speed is set by the GPUs and the engine. No row differs beyond the spread between sessions of one driver.
+
+### 4x 80 GiB CMP 170HX (GA100) Single-Session PCIe Gen4 x16 Benchmark (2026-12-03)
+
+An earlier run on CMP 170HX cards, kept for the record: one session per driver, stock first and `nvidia_rs` about 70 minutes later, 2 to 3 repetitions per row, against the stock driver's mailbox P2P path. Its B=4/B=8 deltas did not reproduce in the interleaved A100 run above. Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
 
 | Workload (`4x 80 GiB GA100`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
 |---|---:|---:|---:|
@@ -45,15 +64,22 @@ Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkS
 | **4.6K / 18.4K Post-Prefill Decode** | `322.8 / 275.3 tok/s` | **`320.6 / 274.3 tok/s`** | -0.68% / -0.36% |
 | **B=4 Concurrent (`4 x 1,088 -> 256`)** | `479.8` E2E / `700.3` sum dec | **`450.2` E2E / `664.5` sum dec** | -6.16% / -5.11% |
 | **B=8 Concurrent (`8 x 1,088 -> 256`)** | `595.5` E2E / `900.9` sum dec | **`571.8` E2E / `847.1` sum dec** | -3.97% / -5.97% |
-| **Model Weight Load (`163.87 GiB`, 4 GPUs)** | `114.66 s` | **`123.69 s`** | +7.9% |
 
-### Single-GPU & Multi-GPU Microbenchmarks (`GA100` / `CMP 170HX`, vs Stock Driver)
+### Single-GPU & Multi-GPU Microbenchmarks (`A100 80GB PCIe`, PCIe Gen4 x16, `615.71.09`, vs Stock Driver)
 
-- **VRAM churn (`cudaMalloc`/`cudaFree` + mmap, 580.178.04):** ~2.3x faster than stock (`~3.3 ms` vs `~7.7 ms` for 20x64 MiB alloc/touch/free cycles).
-- **Blocking sync wakeup latency (580.178.04):** `~155 us` p50 vs `~291 us` stock.
-- **Compute / HBM / PCIe parity (580.178.04):** GEMM, FlashAttention, `llama.cpp` (`Qwen3-14B Q4_K_M`), HBM streaming, and PCIe H2D/D2H match stock within ~0.5% with `uvm_pt_vidmem=1`.
-- **NCCL P2P AllReduce (4x 80 GiB, 64 MiB, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=SYS`, PCIe Gen2 x16):** **`6.459 GB/s`** vs **`5.625 GB/s`** stock (`+14.8%` over stock, `+55.9%` over SHM).
-- **FlashInfer PCIe IPC AllReduce (`cudaIpc`, 4-GPU TP4, PCIe Gen2 x16):** **`22.31 us`** (B=2) / **`21.95 us`** (B=4) vs **`24.74 us`** / **`25.85 us`** stock (`-9.8%` / `-15.1%` latency).
+Three sessions per driver on the same host and in the same sessions as the table above (medians, then the mean of the three sessions):
+
+- **VRAM alloc + free (`cuMemAlloc`/`cuMemFree`, 8 cards bound):** 2 MiB `57 us` vs `347 us` stock (`6.1x` faster), 64 MiB `79 us` vs `1,057 us` (`13.3x` faster). PyTorch mixed-size allocator churn: `53 ms` vs `144 ms` (`2.7x`, one session against two).
+- **Blocking sync wakeup latency:** `116 us` p50 vs `131 us` stock (`-11%`). On a single CMP 170HX under `580.178.04`: `~155 us` vs `~291 us`.
+- **Pinned host alloc + free (`cuMemAllocHost`):** 2 MiB `2.29 ms` vs `2.44 ms` (`-6%`); 64 MiB `78.0 ms` vs `75.1 ms` (`+3.9%`, `nvidia_rs` slower).
+- **PCIe transfers:** pageable H2D `12.5` vs `12.9 GB/s` (`-2.7%`), pageable D2H `8.7` vs `8.8 GB/s`, four streams of pinned H2D + kernel + D2H `33.8` vs `35.3 GB/s` (`-4.4%`, `nvidia_rs` slower), GPU to GPU copy `26.3 GB/s` on both.
+- **NCCL P2P AllReduce (4 ranks, NCCL 2.29.7, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=SYS`):** 64 MiB in `4,252 us` vs `4,246 us` stock (`23.7 GB/s` on both, counting the `2(N-1)/N` bytes a ring moves); 8 KiB `52.8 us` vs `53.1 us`. Parity.
+- **FlashInfer PCIe IPC AllReduce (4 ranks, hidden 4096, bf16, per call with a device sync):** `44.1 us` (2 rows) / `43.0 us` (4 rows) / `52.2 us` (32 rows) vs `43.1 us` / `43.1 us` / `53.3 us` stock. Parity.
+- **Single-GPU PyTorch workloads (one session against two):** eager decode B=1 / B=8 `+0.6%` / `-0.2%`, CUDA Graph decode `-0.6%` / `-0.2%`, 2K prefill `-1.0%`, SDXL-style denoise `-0.9%`, video DiT `-1.0%`.
+- **CE VRAM scrubber:** the 7 to 8 lane, 256 MiB per lane burst self-test reads `235-271 GB/s` aggregate (`39 GB/s` for one lane); a full 79.4 GiB session-start sweep takes `1.09-1.86 s` (`46-78 GB/s`, median `48 GB/s`) while the other cards of the host are still booting (48 card loads).
+
+Earlier figures for PCIe Gen2 x16 CMP 170HX cards (`+14.8%` NCCL P2P AllReduce, `-9.8%` / `-15.1%` FlashInfer PCIe IPC latency, both against the stock driver's mailbox P2P path) are withdrawn: no raw logs of those runs exist, and at Gen4 against a stock driver with the same static BAR1 P2P both collectives are at parity.
+
 - **>64 GiB Late-IPC Placement & 16-Context Stress:** Verified filling 74 GiB (>64 GiB BAR1) before allocating a 4 MiB FlashInfer PCIe IPC workspace (lands below 64 GiB with zero warnings and bit-exact reductions) and 16 simultaneous CUDA + Managed contexts (`UVM_SET_RANGE_GROUP`) across 4 GPUs with zero leaks, warnings, or Xids.
 
 ### Zero-CUDA Direct RMAPI Single-GPU & Multi-GPU Inference ([`llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100))
@@ -164,7 +190,7 @@ See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-
 |---|---|---|
 | **Volta (`GV100`)** | Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V, **CMP 100-210** | **Live physical silicon verified (0-diff)** on 8× V100-SXM2-32GB (with default `1107 MHz` HBM2 + dynamic P0 boost + 25.781 Gbps NVLink 2.0) |
 | **Maxwell & Pascal** | GTX 750–1080 Ti, Titan X, Tesla M40/M60/P4/P40/P100 | **Native Rust HALs implemented & Unicorn-verified offline** *(awaiting physical silicon test)* |
-| **Ampere (`GA100`)** | **CMP 170HX** (8 GB / 10 GB / 48 GB / 80 GB), **A100** PCIe | **Live physical silicon verified** on 1x, 2x, and 4x 80 GiB CMP 170HX at PCIe Gen4 x16 (`GSP-RM 580` & `615`, BAR1 P2P, VMM IPC, CE scrubber, vLLM TP4) |
+| **Ampere (`GA100`)** | **CMP 170HX** (8 GB / 10 GB / 48 GB / 80 GB), **A100** PCIe | **Live physical silicon verified** on 4x 80 GiB CMP 170HX and 8x A100 80GB PCIe at PCIe Gen4 x16 (`GSP-RM 580` & `615`, BAR1 P2P, VMM IPC, CE scrubber, vLLM TP4) |
 | **Turing, Ampere (GA10x), Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, H100/H200, L40S, B100/B200/GB200, GR100, CMP 30HX-90HX | **GSP-RM (`620.70.06` / `615` / `580`) + MMU V2/V3 HALs wired & verified offline** *(physical bring-up in progress)* |
 
 For the full **43-chip architecture matrix**, **verified workload parity table**, and **disassembly-backed table of unlocked NVIDIA restrictions**, see **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)**.
